@@ -7,6 +7,7 @@ authors:
     given-names: PETRO
     website: https://github.com/Kiborgik
 version: 0.5.1
+doi: 10.5281/zenodo.25438064
 license: MIT
 repository-code: https://github.com/Kiborgik/parallel-thinking-mcp
 keywords:

@@ -29,5 +29,7 @@ Wait for CI to pass on the exact commit pushed to `main`, then push the matching
 `v0.5.1`. The tag workflow verifies the CI result and builds the four distribution binaries.
 It includes license notices and checksums, attests the archives and publishes the GitHub Release
 automatically. Review the tag before pushing it. Only pushes to `main` save dependency caches.
-The maintainer publishes the crate separately from a clean local checkout of the tag.
-CI has no crates.io credentials.
+After archival, add the version DOI to `CITATION.cff`. Remove the old DOI when preparing a new version.
+The maintainer publishes the crate from a clean local checkout. Verify that the source, manifest,
+lockfile, license and MCP descriptor match the release tag. Documentation can include the new
+citation and download links. CI has no crates.io credentials.
