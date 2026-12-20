@@ -119,6 +119,108 @@ fn immutable_records_expire_at_the_original_deadline() {
 }
 
 #[test]
+fn packed_and_plain_history_share_search_pagination_and_expiry() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("archive");
+    let db = Archive::open(&path).unwrap();
+    let old = completion(1, 100);
+    let original = serde_json::to_string(&old).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE completions (
+            id TEXT PRIMARY KEY, closed_at INTEGER, expires_at INTEGER, project TEXT,
+            milestone TEXT, client TEXT, kind TEXT, outcome TEXT, snapshot TEXT NOT NULL
+        )",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO completions VALUES (?, ?, ?, NULL, NULL, NULL, 'verify', 'resolved', ?)",
+        rusqlite::params![old.id, old.closed_at, old.expires_at, original],
+    )
+    .unwrap();
+    let mut filter = HistoryFilter {
+        search: Some("résumé".into()),
+        ..Default::default()
+    };
+    assert_eq!(db.page(&filter, 102, 1, None).unwrap().rows[0].id, old.id);
+    let plain = db.stats(&filter, 102).unwrap();
+    assert_eq!(plain.completions, 1);
+    assert_eq!(plain.compressed, 0);
+    assert_eq!(plain.original_bytes, original.len() as u64);
+    assert_eq!(plain.stored_bytes, plain.original_bytes);
+    assert!(db.lookup(&old.id, 102).unwrap().is_some());
+    let mut new = completion(2, 101);
+    new.session.problem = "東京".repeat(rules::HISTORY_PREVIEW_CHARS);
+    new.session.problem.push_str("tail-only");
+    new.session.record.as_mut().unwrap().summary = "résumé".repeat(800);
+    new.metrics.counts.insert("picks".into(), 7);
+    db.save(&new).unwrap();
+    db.save(&old).unwrap();
+    let size: i64 = conn
+        .query_row(
+            "SELECT octet_length(snapshot) + octet_length(packed) FROM completions WHERE id = ?",
+            [&new.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let new_bytes = serde_json::to_vec(&new).unwrap().len() as u64;
+    assert!((size as u64) < new_bytes);
+    let first = db.page(&filter, 102, 1, None).unwrap();
+    assert_eq!(
+        first.rows[0].problem.chars().count(),
+        rules::HISTORY_PREVIEW_CHARS
+    );
+    let next = db
+        .page(&filter, 102, 1, first.next_cursor.as_deref())
+        .unwrap();
+    assert_eq!(next.rows[0].id, old.id);
+    let both = db.stats(&filter, 102).unwrap();
+    assert_eq!(both.metrics.counts["picks"], 7);
+    assert_eq!(both.compressed, 1);
+    assert_eq!(both.original_bytes, plain.original_bytes + new_bytes);
+    assert_eq!(both.stored_bytes, plain.stored_bytes + size as u64);
+    filter.search = Some("tail-only".into());
+    let matched = db.stats(&filter, 102).unwrap();
+    assert_eq!(matched.completions, 1);
+    assert_eq!(matched.stored_bytes, size as u64);
+    assert_eq!(
+        db.lookup(&new.id, 102).unwrap().unwrap().session.problem,
+        new.session.problem
+    );
+    assert_eq!(db.prune(old.expires_at).unwrap(), 1);
+    assert_eq!(
+        db.lookup(&new.id, old.expires_at).unwrap().unwrap().id,
+        new.id
+    );
+}
+
+#[test]
+fn a_damaged_body_fails_closed_but_listing_and_counters_stay_readable() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("archive");
+    let db = Archive::open(&path).unwrap();
+    let mut item = completion(5, 100);
+    item.session.record.as_mut().unwrap().summary = "trace".repeat(500);
+    db.save(&item).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE completions SET packed = x'000102'", [])
+        .unwrap();
+    let mut filter = HistoryFilter::default();
+    assert_eq!(db.page(&filter, 101, 1, None).unwrap().rows[0].id, item.id);
+    assert_eq!(db.stats(&filter, 101).unwrap().completions, 1);
+    assert!(db.lookup(&item.id, 101).is_err());
+    assert!(db.save(&item).is_err());
+    filter.search = Some("東京 100%_".into());
+    assert_eq!(db.page(&filter, 101, 1, None).unwrap().rows[0].id, item.id);
+    assert_eq!(db.stats(&filter, 101).unwrap().completions, 1);
+    filter.search = Some("trace".into());
+    assert!(db.page(&filter, 101, 1, None).is_err());
+    assert!(db.stats(&filter, 101).is_err());
+    assert!(db.lookup(&item.id, item.expires_at).unwrap().is_none());
+    assert_eq!(db.prune(item.expires_at).unwrap(), 1);
+}
+
+#[test]
 fn history_filters_do_not_expose_other_scopes() {
     let directory = tempdir().unwrap();
     let db = Archive::open(&directory.path().join("archive")).unwrap();

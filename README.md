@@ -2,28 +2,31 @@
 
 [![CI](https://github.com/Kiborgik/parallel-thinking-mcp/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Kiborgik/parallel-thinking-mcp/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Kiborgik/parallel-thinking-mcp)](https://github.com/Kiborgik/parallel-thinking-mcp/releases/latest)
-[![crates.io](https://img.shields.io/crates/v/parallel-thinking)](https://crates.io/crates/parallel-thinking)
+[![crates.io](https://img.shields.io/crates/v/parallel-thinking?color=blue)](https://crates.io/crates/parallel-thinking)
 [![MCP Streamable HTTP](https://img.shields.io/badge/MCP-Streamable_HTTP-blue)](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/docs/usage.md)
 [![Rust 1.100+](https://img.shields.io/badge/Rust-1.100%2B-orange)](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/Cargo.toml)
 [![MIT](https://img.shields.io/github/license/Kiborgik/parallel-thinking-mcp)](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/LICENSE)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25438063.svg)](https://doi.org/10.5281/zenodo.25438063)
+[![DOI](https://zenodo.org/badge/github/1503921103.svg)](https://doi.org/10.5281/zenodo.25438063)
 
-**Parallel Thinking is a local MCP server and CLI that helps coding agents test competing explanations before they commit to a fix.** It works with Claude Code, Codex and other MCP clients.
+<sub>`mcp-name: io.github.Kiborgik/parallel-thinking`</sub>
+
+**Parallel Thinking** is a local MCP server and CLI for Claude Code, Codex and other coding agents. It helps them compare options, test competing explanations and revisit decisions when evidence changes.
 
 ## Why use it?
 
-Your agent rules out disk contention using a trace from the wrong run. When it withdraws that trace, Parallel Thinking reopens the disk hypothesis and keeps the valid CPU check. [Try the example](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/docs/evidence.md).
+Your agent blames the CPU for a slowdown. Then you discover its disk trace came from the wrong run. When the agent withdraws that trace, Parallel Thinking reopens the disk hypothesis and keeps the valid CPU check. [Try it](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/docs/evidence.md).
 
 ## Features
 
-- **Verify a claim** against a rival prediction and an observation that contradicts it.
-- **Compare up to four options** on shared criteria, break ties and state what would change the recommendation.
-- **Debug competing causes** by linking each hypothesis to checks that can rule it out.
-- **Review changes** from several perspectives and record the evidence behind each finding.
-- **Check a batch before writing** with `preflight`. Invalid batches leave the session unchanged.
-- **Keep a decision open** with `require_resolved` until the agent addresses missing support.
+- **Verify claims** by testing a competing prediction against an observation.
+- **Compare up to four options** on shared criteria and break ties.
+- **Debug competing causes** with checks that can rule each one out.
+- **Review changes** from several perspectives and cite the evidence for each finding.
+- **Validate batches** with `preflight` before writing anything.
+- **Guard conclusions** with `require_resolved` so missing evidence keeps the session open.
+- **Keep seven days of local history** with automatic compression and searchable records.
 
-The agent runs the checks. The server tracks the links between claims, evidence and conclusions. It makes no model calls and needs no API key. History is off by default, with an optional seven-day local archive.
+Your agent runs the checks. The server tracks their dependencies. It makes no model calls, needs no API key and saves history only when you opt in.
 
 ## Start the server
 
@@ -61,6 +64,4 @@ Try this prompt.
 
 Use `parallel-thinking stats` to check the connection. You and your agent verify the underlying evidence.
 
-[Usage](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/docs/usage.md) · [Agent skill](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/skills/parallel-thinking/SKILL.md) · [Examples and evidence](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/docs/evidence.md) · [Contributing](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/.github/CONTRIBUTING.md)
-
-`mcp-name: io.github.kiborgik/parallel-thinking`
+[Usage](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/docs/usage.md) | [Agent skill](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/skills/parallel-thinking/SKILL.md) | [Examples](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/docs/evidence.md) | [Contribute](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/.github/CONTRIBUTING.md)

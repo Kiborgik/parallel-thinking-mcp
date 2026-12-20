@@ -6,8 +6,8 @@ authors:
   - family-names: YAKOVYSHYN
     given-names: PETRO
     website: https://github.com/Kiborgik
-version: 0.5.1
-doi: 10.5281/zenodo.25438064
+version: 0.5.2
+doi: 10.5281/zenodo.25438063
 license: MIT
 repository-code: https://github.com/Kiborgik/parallel-thinking-mcp
 keywords:

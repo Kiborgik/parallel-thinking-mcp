@@ -1,18 +1,18 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.kiborgik/parallel-thinking",
+  "name": "io.github.Kiborgik/parallel-thinking",
   "title": "Parallel Thinking",
   "description": "Compare alternatives, test competing hypotheses and track evidence in a local MCP server.",
   "repository": {
     "url": "https://github.com/Kiborgik/parallel-thinking-mcp",
     "source": "github"
   },
-  "version": "0.5.1",
+  "version": "0.5.2",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "parallel-thinking",
-      "version": "0.5.1",
+      "version": "0.5.2",
       "packageArguments": [
         { "type": "positional", "value": "serve" }
       ],

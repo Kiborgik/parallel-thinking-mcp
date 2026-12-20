@@ -10,6 +10,6 @@ The Host and Origin checks do not authenticate local processes. Local management
 can expose active records. Keep the port private and do not forward it to a network.
 
 Live session handles grant access to the corresponding record. Treat them as sensitive.
-The optional seven-day SQLite archive contains submitted text and references in plaintext.
-Protect the account and disk accordingly. Your MCP client can keep its own logs.
+The optional seven-day SQLite archive contains submitted text and references. Compression
+provides no encryption. Protect the account and disk accordingly. Your MCP client can keep its own logs.
 See [storage locations and removal](../docs/usage.md#privacy-and-history).

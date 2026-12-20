@@ -1,4 +1,5 @@
 mod history;
+mod storage;
 
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
@@ -87,6 +88,9 @@ pub struct HistoryPage {
 #[derive(Default)]
 pub struct HistoryStats {
     pub completions: usize,
+    pub compressed: usize,
+    pub original_bytes: u64,
+    pub stored_bytes: u64,
     pub metrics: Metrics,
 }
 
@@ -103,7 +107,7 @@ fn history_id(value: &str) -> bool {
 }
 
 impl HistoryFilter {
-    fn selection(&self, now: u64) -> Result<(String, Vec<Value>), String> {
+    fn selection(&self, now: u64, db: Option<&Connection>) -> Result<(String, Vec<Value>), String> {
         let mut sql = String::from(" FROM completions WHERE expires_at > ?");
         let mut values = vec![Value::Integer(timestamp(now)?)];
         for (column, value) in [
@@ -126,12 +130,15 @@ impl HistoryFilter {
             sql.push_str(" AND closed_at < ?");
             values.push(Value::Integer(timestamp(before)?));
         }
-        if let Some(term) = &self.search {
-            sql.push_str(
-                " AND EXISTS (SELECT 1 FROM json_tree(snapshot, '$.session')
-                          WHERE type = 'text' AND instr(atom, ?) > 0)",
-            );
+        if let (Some(term), Some(db)) = (&self.search, db) {
+            let payload = storage::payload_sql(db).map_err(message)?;
             values.push(Value::Text(term.clone()));
+            let index = values.len();
+            sql.push_str(&format!(
+                " AND CASE WHEN instr(json_extract(snapshot, '$.session.problem'), ?{index}) > 0
+                     THEN 1 ELSE EXISTS (SELECT 1 FROM json_tree({payload}, '$.session')
+                         WHERE type = 'text' AND instr(atom, ?{index}) > 0) END",
+            ));
         }
         Ok((sql, values))
     }
@@ -190,6 +197,11 @@ impl Archive {
             return Err(rules::HISTORY_INVALID.into());
         }
         let payload = serde_json::to_string(snapshot).map_err(message)?;
+        let packed = storage::pack(snapshot, &payload);
+        let (inline, body) = match &packed {
+            Some((summary, body)) => (summary, Some(body)),
+            None => (&payload, None),
+        };
         if let Some(parent) = self.path.parent() {
             let mut directories = std::fs::DirBuilder::new();
             #[cfg(unix)]
@@ -204,19 +216,24 @@ impl Archive {
         let tx = db
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(message)?;
-        tx.execute_batch(SCHEMA).map_err(message)?;
+        if !storage::has_packed(&tx).map_err(message)? {
+            tx.execute_batch(SCHEMA).map_err(message)?;
+            tx.execute("ALTER TABLE completions ADD COLUMN packed BLOB", [])
+                .map_err(message)?;
+        }
         let inserted = tx.execute(
-            "INSERT INTO completions (id, closed_at, expires_at, project, milestone, client, kind, outcome, snapshot)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO completions (id, closed_at, expires_at, project, milestone, client, kind, outcome, snapshot, packed)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING",
             params![
                 snapshot.id, snapshot.closed_at, snapshot.expires_at, session.project,
-                session.milestone, session.client, wire(&session.kind), wire(&record.outcome), payload,
+                session.milestone, session.client, wire(&session.kind), wire(&record.outcome), inline, body,
             ],
         ).map_err(message)?;
         if inserted == 0 {
+            let stored = storage::payload_sql(&tx).map_err(message)?;
             let matches: bool = tx
                 .query_row(
-                    "SELECT snapshot = ? FROM completions WHERE id = ?",
+                    &format!("SELECT {stored} = ? FROM completions WHERE id = ?"),
                     params![payload, snapshot.id],
                     |row| row.get(0),
                 )
@@ -232,9 +249,10 @@ impl Archive {
         let Some(db) = self.existing(OpenFlags::SQLITE_OPEN_READ_ONLY)? else {
             return Ok(None);
         };
+        let stored = storage::payload_sql(&db).map_err(message)?;
         let payload: Option<String> = db
             .query_row(
-                "SELECT snapshot FROM completions WHERE id = ? AND expires_at > ?",
+                &format!("SELECT {stored} FROM completions WHERE id = ? AND expires_at > ?"),
                 params![id, now],
                 |row| row.get(0),
             )
@@ -252,7 +270,8 @@ impl Archive {
         limit: usize,
         cursor: Option<&str>,
     ) -> Result<HistoryPage, String> {
-        let (mut selection, mut values) = filter.selection(now)?;
+        let db = self.existing(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let (mut selection, mut values) = filter.selection(now, db.as_ref())?;
         if let Some(cursor) = cursor {
             let (time, id) = cursor
                 .split_once('.')
@@ -264,7 +283,7 @@ impl Archive {
             selection.push_str(" AND (closed_at, id) < (?, ?)");
             values.extend([Value::Integer(timestamp(time)?), Value::Text(id.into())]);
         }
-        let Some(db) = self.existing(OpenFlags::SQLITE_OPEN_READ_ONLY)? else {
+        let Some(db) = db else {
             return Ok(HistoryPage::default());
         };
         let limit = limit.clamp(1, rules::PAGE_MAX);
@@ -302,18 +321,32 @@ impl Archive {
     }
 
     pub fn stats(&self, filter: &HistoryFilter, now: u64) -> Result<HistoryStats, String> {
-        let (selection, values) = filter.selection(now)?;
+        let db = self.existing(OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let (selection, values) = filter.selection(now, db.as_ref())?;
         let mut result = HistoryStats::default();
-        let Some(db) = self.existing(OpenFlags::SQLITE_OPEN_READ_ONLY)? else {
+        let Some(db) = db else {
             return Ok(result);
         };
-        let sql = format!("SELECT json_extract(snapshot, '$.metrics'){selection}");
+        let packed = if storage::has_packed(&db).map_err(message)? {
+            "octet_length(packed)"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT json_extract(snapshot, '$.metrics'), octet_length(snapshot),
+                    json_extract(snapshot, '$.source_bytes'), {packed}{selection}"
+        );
         let mut statement = db.prepare(&sql).map_err(message)?;
-        let rows = statement
-            .query_map(params_from_iter(values), |row| row.get::<_, String>(0))
-            .map_err(message)?;
-        for row in rows {
-            let metrics = serde_json::from_str(&row.map_err(message)?).map_err(message)?;
+        let mut rows = statement.query(params_from_iter(values)).map_err(message)?;
+        while let Some(row) = rows.next().map_err(message)? {
+            let json = row.get_ref(0).map_err(message)?.as_str().map_err(message)?;
+            let metrics = serde_json::from_str(json).map_err(message)?;
+            let inline: u64 = row.get(1).map_err(message)?;
+            let original: Option<u64> = row.get(2).map_err(message)?;
+            let body: Option<u64> = row.get(3).map_err(message)?;
+            result.compressed += usize::from(body.is_some());
+            result.original_bytes += original.unwrap_or(inline);
+            result.stored_bytes += inline + body.unwrap_or_default();
             result.metrics.accumulate(&metrics);
             result.completions += 1;
         }

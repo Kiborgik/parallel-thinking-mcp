@@ -121,7 +121,18 @@ impl Archive {
             Command::Stats { filter } => {
                 let stats = self.stats(&filter, now)?;
                 let count = rules::fill(rules::HISTORY_SUMMARY, &[stats.completions.to_string()]);
-                Ok(format!("{count}\n{}", stats.metrics.summary()))
+                let saved = stats.original_bytes.saturating_sub(stats.stored_bytes);
+                let percent = 100.0 * saved as f64 / stats.original_bytes.max(1) as f64;
+                let storage = rules::fill(
+                    rules::HISTORY_STORAGE,
+                    &[
+                        stats.compressed.to_string(),
+                        stats.original_bytes.to_string(),
+                        stats.stored_bytes.to_string(),
+                        format!("{percent:.1}"),
+                    ],
+                );
+                Ok(format!("{count}\n{}\n{storage}", stats.metrics.summary()))
             }
         }
     }

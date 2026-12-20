@@ -130,3 +130,24 @@ The owner can use `ls --open-only` to recover a live handle and `history list`,
 `history show`, `history export`, `history stats` or `history delete` for saved work.
 Archive IDs cannot resume live sessions. The `drop` tool removes a live record and its saved
 copy immediately. A saved export is context only. Recheck its sources before relying on it.
+
+### Storage and search
+
+Starting with 0.5.2, new records use compression when the compressed data and summary together
+take less space. Existing records stay readable and expire on their original schedule. Use
+0.5.2 or newer to open compressed records. The server never rewrites old records on startup.
+
+Run `parallel-thinking history stats` to see the number of compressed records, original and
+stored bytes, and percentage saved. The figures cover matching, unexpired snapshots, including
+their summaries. SQLite indexes, free pages and other database overhead are excluded.
+
+Listing records and counting outcomes use a short preview and counters. A literal search
+checks the first 100 characters of the problem first. If they do not match, it checks the
+complete session, including evidence and revisions.
+
+In a Windows comparison with 1,254 synthetic completions, the same records used 3,934,597
+bytes as JSON and 2,283,203 bytes with compression and summaries, a 42% reduction. The SQLite
+file fell from 5,058,560 to 2,879,488 bytes. Median CLI time to count matches for a phrase
+in every preview fell from 26 to 21 ms. A phrase present only beyond the preview took 44 ms
+instead of 29 ms. Each timing used 12 alternating measurements after warmup with distribution
+builds of 0.5.1 and 0.5.2. Actual savings depend on record structure and search terms.

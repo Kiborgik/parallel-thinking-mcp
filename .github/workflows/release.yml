@@ -105,4 +105,11 @@ jobs:
       - name: Publish the tagged release with its verified assets
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: |
+          api="repos/$GITHUB_REPOSITORY/git"
+          tag=$(gh api "$api/ref/tags/$GITHUB_REF_NAME" --jq '.object | select(.type == "tag") | .sha')
+          notes=()
+          if [[ -n "$tag" ]]; then
+            notes=(--notes "$(gh api "$api/tags/$tag" --jq .message)")
+          fi
+          gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${notes[@]}"

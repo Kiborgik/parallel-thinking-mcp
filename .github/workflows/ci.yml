@@ -29,6 +29,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Verify the MCP namespace and crate ownership marker
+        run: |
+          python3 - "$GITHUB_REPOSITORY_OWNER" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          name = json.loads(Path('server.json').read_text())['name']
+          if not name.startswith(f'io.github.{sys.argv[1]}/'):
+              sys.exit('MCP namespace must match the GitHub account, including case.')
+          if f'`mcp-name: {name}`' not in Path('README.md').read_text(encoding='utf-8'):
+              sys.exit('Missing the exact MCP name in the crate README.')
+          PY
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
       - &cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
