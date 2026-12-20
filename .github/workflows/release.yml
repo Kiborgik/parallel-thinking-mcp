@@ -1,0 +1,108 @@
+name: GitHub Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  tag:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Match the tag to the crate, citation and MCP package
+        run: |
+          version=$(python3 -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])")
+          test "$GITHUB_REF" = "refs/tags/v$version"
+          grep -Fx "version: $version" CITATION.cff
+          jq -e --arg v "$version" '.version == $v and .packages[0].version == $v' server.json
+      - name: Require passing main CI on the tagged commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git rev-parse HEAD)
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs"
+          status=$(gh api "$runs?branch=main&event=push&head_sha=$sha&per_page=1" --jq '.workflow_runs[0].conclusion')
+          if [[ "$status" != success ]]; then
+            echo "::error::Wait for main CI to pass on $sha before releasing."
+            exit 1
+          fi
+
+  build:
+    needs: tag
+    uses: ./.github/workflows/ci.yml
+    with:
+      binaries: true
+
+  package:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: binary-*
+          path: builds
+      - run: cargo install --locked --features cli --bin cargo-about --version 0.9.3 cargo-about
+      - name: Include dependency notices and package the native executables
+        run: |
+          python3 -c "import json,tomllib; print('accepted =',json.dumps(tomllib.load(open('deny.toml','rb'))['licenses']['allow'])); print('ignore-dev-dependencies = true')" > "$RUNNER_TEMP/about.toml"
+          mkdir assets
+          for dir in builds/binary-*; do
+            target=${dir#builds/binary-}
+            name="parallel-thinking-$GITHUB_REF_NAME-$target"
+            cargo about generate --locked --fail --target "$target" --config "$RUNNER_TEMP/about.toml" --output-file "$dir/THIRD-PARTY-NOTICES.txt" .github/notices.hbs
+            cp LICENSE README.md "$dir"
+            chmod 0644 "$dir/README.md" "$dir/LICENSE" "$dir/THIRD-PARTY-NOTICES.txt"
+            if [[ "$target" == *-windows-* ]]; then
+              test -s "$dir/parallel-thinking.exe"
+              (cd "$dir" && zip -q "../../assets/$name.zip" parallel-thinking.exe README.md LICENSE THIRD-PARTY-NOTICES.txt)
+            else
+              test -s "$dir/parallel-thinking"
+              chmod 0755 "$dir/parallel-thinking"
+              tar --owner=0 --group=0 --numeric-owner -czf "assets/$name.tar.gz" -C "$dir" parallel-thinking README.md LICENSE THIRD-PARTY-NOTICES.txt
+            fi
+          done
+          cd assets
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-assets
+          path: assets/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: release-assets
+          path: assets
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-checksums: assets/SHA256SUMS
+          create-storage-record: false
+      - name: Publish the tagged release with its verified assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

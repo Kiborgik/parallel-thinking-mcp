@@ -1,0 +1,23 @@
+pub const GAPS: &str = "gaps";
+pub const OUTCOME_LABEL: &str = "outcome";
+pub const VIABLE_RIVALS: &str = "rivals still open";
+pub const DEVELOPED_RIVALS: &str = "rivals developed as branches";
+pub const OVER_LABEL: &str = "over";
+pub const GROUPED_GAPS: &str = "{0} {1} ({2})";
+pub const FULL_DETAIL_HINT: &str =
+    "Use show full for the problem, branches, evidence and remaining checks.";
+pub const BRIEF_GAP_LIMIT: &str = "{0} {1} concluded\noutcome: {2}\ngaps: {3} (show full for IDs, evidence and open checks)\nsummary: {4}";
+pub const MISSING_SCORES: &str = "missing scores";
+pub const EVIDENCE_LABEL: &str = "evidence and checks";
+pub const CHALLENGES_LABEL: &str = "challenges";
+pub const OPEN_CHALLENGES: &str = "open challenges";
+pub const CLAIM_PREDICTION: &str = "predicts";
+pub const CLAIM_OBSERVATION: &str = "observed";
+pub const ANSWERS_LABEL: &str = "answers";
+pub const TEST_COUNTS: &str = "tests planned {0}, attempted {1}, settled {2}";
+pub const TOTALS_LABEL: &str = "total";
+pub const INTENT_LABEL: &str = "intent";
+pub const PROMOTED_KIND: &str = "kind {0}";
+pub const CHALLENGER_ADVANTAGE: &str = "against {0}, {1} leads on {2}";
+pub const CHALLENGER_NO_EDGE: &str = "against {0}, {1} has no higher rating";
+pub const LIVE_STATS: &str = "Running process";
