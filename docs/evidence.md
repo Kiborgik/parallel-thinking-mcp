@@ -14,7 +14,7 @@ After [connecting the server](../README.md#connect-your-client), give your agent
 > Try to conclude with `require_resolved` enabled. Tell me what is missing, then restore
 > the queue reading with a fresh reference and try again.
 
-The [regression test](../tests/engine/outcomes.rs#L75) uses synthetic measurements. It tries
+The [regression test](../tests/engine/outcomes.rs#L73) uses synthetic measurements. It tries
 the intermediate conclusions on copies so the original investigation stays open.
 
 | Stage | What the agent can conclude |
@@ -37,11 +37,11 @@ It cannot tell which machine produced a trace or whether an agent actually ran a
 **Pick a design.** Compare three options on quality, reliability and speed. When two runners-up
 tie, the order in which the agent listed them should never decide which one gets challenged.
 The [comparison test](../tests/engine/outcomes.rs#L19) switches their order and checks that the
-same missing justification keeps the decision provisional.
+decision stays open until the same missing justification is added.
 
 **Check a long batch.** Ask the agent to send `add` with `preflight: true` before committing a
-large set of linked observations. A [successful preflight](../tests/http.rs#L335) leaves the
-session unchanged. A [guarded close](../tests/http.rs#L377) lets the agent supply missing
+large set of linked observations. A [successful preflight](../tests/http.rs#L319) leaves the
+session unchanged. A [guarded close](../tests/http.rs#L361) lets the agent supply missing
 evidence and finish the same session with one saved record when history is enabled.
 
 ## What we measured

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::model::{AssumptionState, Basis, ClaimType, LinkKind, Node, NodeKind, Session};
+use crate::model::{AssumptionState, Basis, ClaimType, Fit, LinkKind, Node, NodeKind, Session};
 
 #[derive(Clone, Copy)]
 struct Proof {
@@ -13,7 +13,38 @@ impl Session {
     }
 
     pub fn grounded(&self, node: &Node) -> bool {
-        self.proof(node, &mut HashMap::new()).is_some()
+        self.standing(node, &mut HashMap::new()).is_some()
+    }
+
+    pub(crate) fn foretold(&self, statement: &Node, claim: &Node) -> bool {
+        let before = |step: usize| step <= statement.checked_at;
+        let mut links = self
+            .links
+            .iter()
+            .filter(|link| link.from == statement.id && link.to == claim.id)
+            .peekable();
+        let worded = claim.stated_at > 0
+            || claim
+                .history
+                .iter()
+                .all(|revision| revision.text == claim.text);
+        worded
+            && before(claim.stated_at)
+            && (links.peek().is_none() || links.any(|link| before(link.stated_at)))
+    }
+
+    pub(crate) fn holds_up(&self, node: &Node) -> bool {
+        if node.basis.is_some() {
+            self.grounded(node)
+        } else {
+            self.rests_on_proof(&node.depends_on)
+        }
+    }
+
+    fn rests_on_proof(&self, premises: &[String]) -> bool {
+        premises
+            .iter()
+            .all(|id| self.node(id).is_some_and(|node| self.grounded(node)))
     }
 
     pub fn check_state(&self, node: &Node) -> Option<AssumptionState> {
@@ -27,6 +58,24 @@ impl Session {
         }
     }
 
+    pub fn fit(&self, requirement: &str, branch: &str) -> Option<Fit> {
+        let entry = self.assessment(requirement, branch)?;
+        let grounded = based(entry.basis, &entry.refs, &entry.depends_on)
+            && self.rests_on_proof(&entry.depends_on);
+        Some(if grounded { entry.fit } else { Fit::Unknown })
+    }
+
+    pub fn failed_requirements<'a>(&'a self, branch: &'a str) -> impl Iterator<Item = &'a str> {
+        self.requirements
+            .iter()
+            .map(|requirement| requirement.id.as_str())
+            .filter(move |id| self.fit(id, branch) == Some(Fit::Failed))
+    }
+
+    pub fn eligible(&self, branch: &str) -> bool {
+        self.failed_requirements(branch).next().is_none()
+    }
+
     pub fn branch_ran(&self, branch: &str) -> bool {
         self.branch_proof(branch, |proof| proof.ran)
     }
@@ -38,7 +87,18 @@ impl Session {
     fn branch_proof(&self, branch: &str, accepts: impl Fn(Proof) -> bool) -> bool {
         let mut proofs = HashMap::new();
         self.nodes_on(Some(branch))
-            .any(|node| self.proof(node, &mut proofs).is_some_and(&accepts))
+            .any(|node| self.standing(node, &mut proofs).is_some_and(&accepts))
+    }
+
+    fn standing<'a>(
+        &'a self,
+        node: &'a Node,
+        proofs: &mut HashMap<&'a str, Option<Proof>>,
+    ) -> Option<Proof> {
+        if node.flagged {
+            return None;
+        }
+        self.proof(node, proofs)
     }
 
     fn proof<'a>(
@@ -66,38 +126,58 @@ impl Session {
         if node.kind == NodeKind::Rival && !complete_exclusion(node) {
             return None;
         }
-        let supports = self
+        let mut supports: Vec<&String> = self
             .links
             .iter()
             .filter(|link| link.kind == LinkKind::Supports && link.to == node.id)
-            .map(|link| &link.from);
-        let mut premises = node.depends_on.iter().chain(supports).peekable();
-        let linked = premises.peek().is_some();
+            .map(|link| &link.from)
+            .collect();
+        let mut premises: Vec<&String> = node.depends_on.iter().collect();
+        if node.basis.is_none() {
+            premises.append(&mut supports);
+        }
         let grounded = match node.basis {
-            Some(Basis::Ran | Basis::Read) => !node.refs.is_empty(),
-            Some(Basis::Derived) => !node.depends_on.is_empty(),
             None => {
-                linked
+                !premises.is_empty()
                     && node
                         .history
                         .iter()
                         .all(|revision| revision.text == node.text && revision.row == node.row)
             }
+            basis => based(basis, &node.refs, &node.depends_on),
         };
         if !grounded {
             return None;
         }
-        let mut proof = Proof {
-            ran: node.basis == Some(Basis::Ran),
-        };
-        if linked {
-            proofs.insert(&node.id, None);
-            for id in premises {
-                proof.ran |= self.proof(self.node(id)?, proofs)?.ran;
-            }
-            proofs.insert(&node.id, Some(proof));
+        proofs.insert(&node.id, None);
+        let proof = self.premised(node.measured(), &premises, &supports, proofs);
+        proofs.insert(&node.id, proof);
+        proof
+    }
+
+    fn premised<'a>(
+        &'a self,
+        ran: bool,
+        premises: &[&'a String],
+        supports: &[&'a String],
+        proofs: &mut HashMap<&'a str, Option<Proof>>,
+    ) -> Option<Proof> {
+        let mut proof = Proof { ran };
+        for id in premises {
+            proof.ran |= self.proof(self.node(id)?, proofs)?.ran;
+        }
+        for node in supports.iter().filter_map(|id| self.node(id)) {
+            proof.ran |= self.proof(node, proofs).is_some_and(|proof| proof.ran);
         }
         Some(proof)
+    }
+}
+
+pub(super) fn based(basis: Option<Basis>, refs: &[String], depends_on: &[String]) -> bool {
+    match basis {
+        Some(Basis::Ran | Basis::Read) => !refs.is_empty(),
+        Some(Basis::Derived) => !depends_on.is_empty(),
+        None => false,
     }
 }
 

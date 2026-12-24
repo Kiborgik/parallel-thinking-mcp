@@ -18,21 +18,22 @@ mod challenges;
 mod evidence;
 #[path = "engine/outcomes.rs"]
 mod outcomes;
+#[path = "engine/requirements.rs"]
+mod requirements;
+#[path = "engine/table.rs"]
+mod table;
 
 fn parse<T: DeserializeOwned>(value: Value) -> T {
     serde_json::from_value(value).expect("fixture matches the input schema")
 }
 
+fn begin(start: Value) -> Result<(Session, Applied), Refusal> {
+    let id = "t1".to_string();
+    engine::start(id, parse(start), None, NODE_CAP, Instant::now())
+}
+
 fn open(start: Value) -> Session {
-    engine::start(
-        "t1".to_string(),
-        parse(start),
-        None,
-        NODE_CAP,
-        Instant::now(),
-    )
-    .expect("fixture starts")
-    .0
+    begin(start).expect("fixture starts").0
 }
 
 fn quick() -> Session {
@@ -53,8 +54,12 @@ fn add(session: &mut Session, items: Value) -> Result<Applied, Refusal> {
     apply_with(session, items, NODE_CAP)
 }
 
+fn try_one(session: &mut Session, item: Value) -> Result<Applied, Refusal> {
+    add(session, json!([item]))
+}
+
 fn add_one(session: &mut Session, item: Value) {
-    add(session, json!([item])).unwrap();
+    try_one(session, item).unwrap();
 }
 
 fn nudge_after(session: &mut Session, items: Value) -> Option<NudgeCode> {
@@ -64,6 +69,11 @@ fn nudge_after(session: &mut Session, items: Value) -> Option<NudgeCode> {
 
 fn conclude(session: &mut Session, input: ConcludeInput, now: Instant) -> Result<(), Refusal> {
     engine::conclude(session, input, NODE_CAP, now)
+}
+
+fn finish(session: &mut Session, summary: &str) {
+    let verdict = verdict_of(json!({"summary": summary}));
+    conclude(session, verdict, Instant::now()).unwrap();
 }
 
 fn compare_nudge(session: &mut Session) -> Option<NudgeCode> {
@@ -138,8 +148,8 @@ fn argue_and_score(session: &mut Session) {
 
 fn settled() -> Value {
     json!([
-        {"op": "node", "branch": "A", "kind": "evidence", "text": "bench", "refs": ["cargo bench"], "basis": "ran"},
-        {"op": "node", "branch": "B", "kind": "evidence", "text": "bench", "refs": ["cargo bench"], "basis": "ran"},
+        {"op": "node", "branch": "A", "kind": "evidence", "text": "bench", "refs": ["cargo bench"], "basis": "ran", "subject": "proposal"},
+        {"op": "node", "branch": "B", "kind": "evidence", "text": "bench", "refs": ["cargo bench"], "basis": "ran", "subject": "proposal"},
         {"op": "link", "from": "B1", "to": "A1", "relation": "contradicts"},
         {"op": "score", "criterion": "c1", "branch": "A", "rating": "strong", "reason": "disk"},
         {"op": "score", "criterion": "c2", "branch": "A", "rating": "mixed", "reason": "free"},
@@ -177,6 +187,19 @@ fn verdict() -> ConcludeInput {
         "reasons": [{"criterion": "c1", "reason": "ram"}, {"criterion": "c2", "reason": "tie"}],
         "traps": [{"branch": "A", "trap": "disk latency on every write"}],
         "flip": "records must survive restarts"
+    }))
+}
+
+fn pick(chosen: &str, rejected: &str, guarded: bool) -> ConcludeInput {
+    parse(json!({
+        "session": "t1",
+        "summary": "picked",
+        "verdict": "pick",
+        "chosen": chosen,
+        "reasons": [{"criterion": "c1", "reason": "cost"}],
+        "traps": [{"branch": rejected, "trap": "misses the requirement"}],
+        "flip": "the other wins if previews stop repeating",
+        "require_resolved": guarded
     }))
 }
 
@@ -237,17 +260,9 @@ fn a_complete_verdict_concludes_and_carries_unverified_assumptions() {
 #[test]
 fn writes_to_a_concluded_session_are_refused() {
     let mut session = quick();
-    conclude(
-        &mut session,
-        verdict_of(json!({"summary": "fresh"})),
-        Instant::now(),
-    )
-    .unwrap();
-    let refusal = add(
-        &mut session,
-        json!([{"op": "node", "kind": "note", "text": "late"}]),
-    )
-    .unwrap_err();
+    finish(&mut session, "fresh");
+    let late = json!({"op": "node", "kind": "note", "text": "late"});
+    let refusal = try_one(&mut session, late).unwrap_err();
     assert_eq!(refusal.code, RefusalCode::Concluded);
 }
 
@@ -300,11 +315,8 @@ fn retried_keys_do_not_duplicate() {
 fn a_fifth_branch_is_refused() {
     let mut session =
         open(json!({"problem": "p", "kind": "decision", "alternatives": alternatives(4)}));
-    let refusal = add(
-        &mut session,
-        json!([{"op": "branch", "label": "fifth", "hypothesis": "one more"}]),
-    )
-    .unwrap_err();
+    let fifth = json!({"op": "branch", "label": "fifth", "hypothesis": "one more"});
+    let refusal = try_one(&mut session, fifth).unwrap_err();
     assert_eq!(refusal.code, RefusalCode::BranchLimit);
 }
 
@@ -531,11 +543,10 @@ fn a_mismatched_after_is_reported_not_refused() {
 #[test]
 fn debug_needs_a_falsifying_check_per_hypothesis() {
     let mut session = open(json!({"problem": "flaky test", "kind": "debug"}));
-    add(
+    add_one(
         &mut session,
-        json!([{"op": "node", "kind": "hypothesis", "text": "race on port"}]),
-    )
-    .unwrap();
+        json!({"op": "node", "kind": "hypothesis", "text": "race on port"}),
+    );
     assert!(!engine::progress(&session).ready);
     add(
         &mut session,
@@ -573,17 +584,15 @@ fn findings_rows_need_every_field_and_a_ruling_for_agent_changes() {
 fn review_needs_every_lens_walked() {
     let mut session =
         open(json!({"problem": "review", "kind": "review", "lenses": ["spec", "bugs"]}));
-    add(
+    add_one(
         &mut session,
-        json!([{"op": "walk", "lens": "l1", "note": "matches"}]),
-    )
-    .unwrap();
+        json!({"op": "walk", "lens": "l1", "note": "matches"}),
+    );
     assert!(!engine::progress(&session).ready);
-    add(
+    add_one(
         &mut session,
-        json!([{"op": "walk", "lens": "l2", "note": "none found"}]),
-    )
-    .unwrap();
+        json!({"op": "walk", "lens": "l2", "note": "none found"}),
+    );
     assert!(engine::progress(&session).ready);
 }
 
@@ -684,20 +693,38 @@ fn names_cannot_shadow_future_ids_or_existing_labels() {
 }
 
 #[test]
-fn id_shaped_keys_are_refused() {
-    let mut session = decision();
-    let item = json!([{"op": "node", "key": "c1", "kind": "note", "text": "x"}]);
-    assert_eq!(refusal_of(&mut session, item), RefusalCode::KeyLooksLikeId);
+fn malformed_items_are_refused_with_their_code() {
+    let cases = [
+        (
+            json!({"op": "node", "key": "c1", "kind": "note", "text": "x"}),
+            RefusalCode::KeyLooksLikeId,
+        ),
+        (
+            json!({"op": "score", "criterion": "c1", "branch": "A", "reason": "slow"}),
+            RefusalCode::Missing,
+        ),
+        (
+            json!({"op": "branch", "label": "x", "hypothesis": "y", "confidence": 0.6}),
+            RefusalCode::BadItem,
+        ),
+        (
+            json!({"op": "node", "kind": "note", "text": "plain", "critical": true}),
+            RefusalCode::BadItem,
+        ),
+    ];
+    for (item, code) in cases {
+        let refused = refusal_of(&mut decision(), json!([item]));
+        assert_eq!(refused, code, "{item}");
+    }
 }
 
 #[test]
 fn a_key_reused_for_different_content_is_refused() {
     let mut session = quick();
-    add(
+    add_one(
         &mut session,
-        json!([{"op": "node", "key": "first", "kind": "note", "text": "one"}]),
-    )
-    .unwrap();
+        json!({"op": "node", "key": "first", "kind": "note", "text": "one"}),
+    );
     let item = json!([{"op": "node", "key": "first", "kind": "note", "text": "two"}]);
     assert_eq!(refusal_of(&mut session, item), RefusalCode::KeyReused);
 }
@@ -780,12 +807,7 @@ fn a_nudge_held_back_by_the_quiet_reply_is_delivered_next() {
 fn a_concluded_session_is_never_nudged() {
     let mut session = quick();
     critical_assumption(&mut session);
-    conclude(
-        &mut session,
-        verdict_of(json!({"summary": "done"})),
-        Instant::now(),
-    )
-    .unwrap();
+    finish(&mut session, "done");
     assert_eq!(compare_nudge(&mut session), None);
 }
 
@@ -801,11 +823,10 @@ fn the_budget_nudge_follows_the_node_cap() {
 #[test]
 fn a_retried_check_is_not_reported_as_created() {
     let mut session = quick();
-    add(
+    add_one(
         &mut session,
-        json!([{"op": "node", "key": "cache-warm", "kind": "assumption", "text": "cache is warm"}]),
-    )
-    .unwrap();
+        json!({"op": "node", "key": "cache-warm", "kind": "assumption", "text": "cache is warm"}),
+    );
     let check = json!([{"op": "check", "key": "warm-check", "node": "cache-warm", "result": "verified", "ref": "log:9", "basis": "ran"}]);
     add(&mut session, check.clone()).unwrap();
     assert!(add(&mut session, check).unwrap().created.is_empty());
@@ -839,14 +860,7 @@ fn ids_resolve_without_regard_to_case() {
 #[test]
 fn start_refusals_name_the_field_they_came_from() {
     let start = json!({"problem": "p", "kind": "decision", "criteria": ["c"], "alternatives": alternatives(5)});
-    let refusal = engine::start(
-        "t1".to_string(),
-        parse(start),
-        None,
-        NODE_CAP,
-        Instant::now(),
-    )
-    .unwrap_err();
+    let refusal = begin(start).unwrap_err();
     assert_eq!(
         refusal.item,
         Some(rules::fill(rules::START_LABELS[2], &["5"]))
@@ -963,13 +977,6 @@ fn debug_alternatives_start_as_hypotheses() {
 }
 
 #[test]
-fn a_field_the_op_does_not_use_is_refused() {
-    let mut session = quick();
-    let item = json!([{"op": "branch", "label": "x", "hypothesis": "y", "confidence": 0.6}]);
-    assert_eq!(refusal_of(&mut session, item), RefusalCode::BadItem);
-}
-
-#[test]
 fn start_and_conclude_inputs_refuse_unknown_fields() {
     let start = json!({"problem": "p", "kind": "verify", "alternative": []});
     let verdict = json!({"session": "t1", "summary": "s", "trap": []});
@@ -1041,11 +1048,10 @@ fn the_first_compare_question_follows_the_session_state() {
 fn a_verification_session_with_a_second_answer_open_is_not_one_line() {
     let mut session = quick();
     add(&mut session, notes(None, 1)).unwrap();
-    add(
+    add_one(
         &mut session,
-        json!([{"op": "branch", "label": "other", "hypothesis": "maybe"}]),
-    )
-    .unwrap();
+        json!({"op": "branch", "label": "other", "hypothesis": "maybe"}),
+    );
     let low = json!([{"op": "node", "kind": "note", "text": "unsure", "confidence": 0.3}]);
     assert_eq!(nudge_after(&mut session, low), None);
 }
@@ -1089,13 +1095,6 @@ fn concluding_at_the_node_cap_records_the_remaining_gaps() {
             .check_items
             .is_empty()
     );
-}
-
-#[test]
-fn a_missing_rating_is_refused_as_missing() {
-    let mut session = decision();
-    let item = json!([{"op": "score", "criterion": "c1", "branch": "A", "reason": "slow"}]);
-    assert_eq!(refusal_of(&mut session, item), RefusalCode::Missing);
 }
 
 #[test]
@@ -1238,14 +1237,7 @@ fn two_criteria_cannot_share_a_name() {
         "problem": "p", "kind": "decision", "criteria": ["cost", "Cost"],
         "alternatives": alternatives(2)
     });
-    let refusal = engine::start(
-        "t1".to_string(),
-        parse(start),
-        None,
-        NODE_CAP,
-        Instant::now(),
-    )
-    .unwrap_err();
+    let refusal = begin(start).unwrap_err();
     assert_eq!(
         (refusal.code, refusal.item),
         (
@@ -1355,13 +1347,6 @@ fn a_branch_opened_from_a_falsified_assumption_is_flagged() {
 }
 
 #[test]
-fn assumption_fields_on_another_kind_are_refused() {
-    let mut session = quick();
-    let item = json!([{"op": "node", "kind": "note", "text": "plain", "critical": true}]);
-    assert_eq!(refusal_of(&mut session, item), RefusalCode::BadItem);
-}
-
-#[test]
 fn row_fields_on_a_note_are_refused() {
     let mut session = quick();
     let items = json!([
@@ -1445,6 +1430,8 @@ fn field_value(field: &str) -> Value {
         "branch" => json!("A"),
         "over" => json!("B"),
         "lens" => json!("l1"),
+        "requirement" => json!("r1"),
+        "fit" => json!("unknown"),
         "basis" => json!("ran"),
         _ => json!("x"),
     }
@@ -1568,12 +1555,12 @@ fn a_revised_basis_regrounds_the_kept_refs() {
     let mut session = quick();
     let items = json!([
         {"op": "node", "kind": "evidence", "text": "fast", "refs": ["bench"], "basis": "ran"},
-        {"op": "revise", "node": "n1", "basis": "derived"}
+        {"op": "revise", "node": "n1", "basis": "read"}
     ]);
     add(&mut session, items).unwrap();
     assert_eq!(
         session.node("n1").and_then(|node| node.basis),
-        Some(Basis::Derived)
+        Some(Basis::Read)
     );
 }
 
@@ -1617,7 +1604,7 @@ fn a_grounded_claim_keeps_its_basis() {
 fn every_missing_required_field_is_named() {
     let mut base = open(json!({
         "problem": "p", "kind": "decision", "criteria": ["cost"], "lenses": ["spec"],
-        "alternatives": alternatives(2)
+        "requirements": ["reuse"], "alternatives": alternatives(2)
     }));
     add(
         &mut base,
@@ -1768,10 +1755,38 @@ fn a_leader_with_a_run_is_not_asked_for_one() {
     add(&mut session, graded("mixed")).unwrap();
     add(
         &mut session,
-        json!([{"op": "node", "branch": "A", "kind": "evidence", "text": "bench ok", "refs": ["cargo bench"], "basis": "ran"}]),
+        json!([{"op": "node", "branch": "A", "kind": "evidence", "text": "bench ok", "refs": ["cargo bench"], "basis": "ran", "subject": "proposal"}]),
     )
     .unwrap();
     assert_eq!(nudge_after(&mut session, led_by_a()), None);
+}
+
+#[test]
+fn debug_lists_open_checks_until_every_cause_is_settled() {
+    let mut session =
+        open(json!({"problem": "flaky", "kind": "debug", "alternatives": alternatives(2)}));
+    add(
+        &mut session,
+        json!([
+            {"op": "node", "key": "port", "kind": "assumption", "text": "port busy", "check": "run alone", "supports": ["A1"]},
+            {"op": "node", "key": "clock", "kind": "assumption", "text": "clock drifts", "check": "pin it", "supports": ["B1"]},
+            {"op": "node", "kind": "assumption", "text": "unrelated", "check": "later"}
+        ]),
+    )
+    .unwrap();
+    let pending = |session: &Session| {
+        let run = engine::progress(session).run;
+        run.map(|run| run.checks).unwrap_or_default()
+    };
+    assert!(engine::progress(&session).ready);
+    assert_eq!(pending(&session), ["n1", "n2"]);
+    let result = |node: &str, result: &str| json!({"op": "check", "node": node, "result": result, "ref": "run", "basis": "ran"});
+    add_one(&mut session, result("clock", "inconclusive"));
+    assert_eq!(pending(&session), ["n1", "n2"]);
+    add_one(&mut session, result("clock", "falsified"));
+    assert_eq!(pending(&session), ["n1"]);
+    add_one(&mut session, result("port", "verified"));
+    assert!(pending(&session).is_empty());
 }
 
 #[test]
@@ -1794,13 +1809,27 @@ fn a_debug_conclusion_names_a_standing_cause() {
 }
 
 #[test]
+fn a_debug_conclusion_says_once_that_it_takes_no_reasons_or_traps() {
+    let mut session = debug_ready();
+    let extra = json!({"summary": "race", "causes": ["race"],
+        "reasons": [{"criterion": "records", "reason": "seen"}],
+        "traps": [{"branch": "A1", "trap": "clock"}, {"branch": "B1", "trap": "port"}]});
+    let refusal = conclude(&mut session, verdict_of(extra), Instant::now()).unwrap_err();
+    assert_eq!(refusal.code, RefusalCode::VerdictIncomplete);
+    let unused = parallel_thinking::rules::VERDICT_UNUSED;
+    assert_eq!(
+        refusal.args,
+        [parallel_thinking::rules::fill(unused, &["debug"])]
+    );
+}
+
+#[test]
 fn a_ruled_out_hypothesis_is_not_a_cause() {
     let mut session = debug_ready();
-    add(
+    add_one(
         &mut session,
-        json!([{"op": "check", "node": "alone", "result": "falsified", "ref": "run:1", "basis": "ran"}]),
-    )
-    .unwrap();
+        json!({"op": "check", "node": "alone", "result": "falsified", "ref": "run:1", "basis": "ran"}),
+    );
     let refusal = conclude(
         &mut session,
         verdict_of(json!({"summary": "s", "causes": ["race"]})),
@@ -1821,12 +1850,7 @@ fn a_debug_with_every_hypothesis_ruled_out_concludes_without_a_cause() {
         ]),
     )
     .unwrap();
-    conclude(
-        &mut session,
-        verdict_of(json!({"summary": "unknown cause"})),
-        Instant::now(),
-    )
-    .unwrap();
+    finish(&mut session, "unknown cause");
 }
 
 #[test]

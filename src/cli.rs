@@ -98,7 +98,13 @@ pub fn run() -> ExitCode {
                 ("limit", limit.to_string()),
             ],
         ),
-        Command::History(args) => archive::run(args),
+        Command::History(args) => match archive::run(args) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => fail(&error),
+        },
         Command::Show {
             id,
             view,

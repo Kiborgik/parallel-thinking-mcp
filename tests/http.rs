@@ -1,3 +1,5 @@
+mod support;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -82,41 +84,23 @@ fn names(list: &Value) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn health_answers_on_loopback() {
-    assert_eq!(
-        send(get("/healthz", LOOPBACK, None)).await.0,
-        StatusCode::OK
-    );
-}
-
-#[tokio::test]
-async fn stats_answer_on_loopback() {
-    assert_eq!(
-        send(get(rules::STATS_PATH, LOOPBACK, None)).await.0,
-        StatusCode::OK
-    );
-}
-
-#[tokio::test]
-async fn a_foreign_host_is_forbidden() {
-    assert_eq!(
-        send(get("/healthz", "evil.example", None)).await.0,
-        StatusCode::FORBIDDEN
-    );
+async fn read_routes_answer_loopback_hosts_only() {
+    let cases = [
+        ("/healthz", LOOPBACK, StatusCode::OK),
+        (rules::STATS_PATH, LOOPBACK, StatusCode::OK),
+        ("/sessions/zzzz", LOOPBACK, StatusCode::NOT_FOUND),
+        ("/healthz", "evil.example", StatusCode::FORBIDDEN),
+    ];
+    for (path, host, status) in cases {
+        let answer = send(get(path, host, None)).await.0;
+        assert_eq!(answer, status, "{host}{path}");
+    }
 }
 
 #[tokio::test]
 async fn a_foreign_origin_is_forbidden() {
     let request = get("/healthz", LOOPBACK, Some("http://evil.example"));
     assert_eq!(send(request).await.0, StatusCode::FORBIDDEN);
-}
-
-#[tokio::test]
-async fn an_unknown_session_read_is_not_found() {
-    assert_eq!(
-        send(get("/sessions/zzzz", LOOPBACK, None)).await.0,
-        StatusCode::NOT_FOUND
-    );
 }
 
 #[tokio::test]
@@ -389,13 +373,7 @@ async fn guarded_close_keeps_unsupported_work_open_until_repaired() {
     let refused = call(&service, "conclude", finish.clone()).await;
     assert_eq!(refused["result"]["isError"], true);
     assert_eq!(service.sessions().open_count, 1);
-    assert_eq!(
-        archive
-            .stats(&HistoryFilter::default(), 0)
-            .unwrap()
-            .completions,
-        0
-    );
+    assert_eq!(support::completions(&archive, 0), 0);
     assert!(service.stats_data().metrics.counts.is_empty());
     let write = call(
         &service,
@@ -411,13 +389,7 @@ async fn guarded_close_keeps_unsupported_work_open_until_repaired() {
         false
     );
     assert_eq!(service.sessions().open_count, 0);
-    assert_eq!(
-        archive
-            .stats(&HistoryFilter::default(), 0)
-            .unwrap()
-            .completions,
-        1
-    );
+    assert_eq!(support::completions(&archive, 0), 1);
     assert_eq!(
         service.stats_data().metrics.counts.get("outcome.resolved"),
         Some(&1)
@@ -699,4 +671,40 @@ async fn promotion_preserves_existing_work() {
     let full = call(&service, "show", json!({"session":id,"view":"full"})).await;
     assert_eq!(full["result"]["isError"], false);
     assert!(full.to_string().contains("case-31"));
+}
+
+#[tokio::test]
+async fn start_returns_the_handle_and_its_text_as_structured_content() {
+    let service = Arc::new(Service::new(Limits::default()));
+    let opening = json!({"problem":"same","kind":"verify"});
+    let first = call(&service, "start", opening.clone()).await;
+    let second = call(&service, "start", opening).await;
+    let structured = &first["result"]["structuredContent"];
+    let handle = structured[rules::STRUCTURED_SESSION]
+        .as_str()
+        .expect("structured handle");
+    assert_eq!(
+        structured[rules::STRUCTURED_TEXT],
+        first["result"]["content"][0]["text"]
+    );
+    assert!(service.sessions().listed.contains(&handle.to_string()));
+    assert_ne!(
+        second["result"]["structuredContent"][rules::STRUCTURED_SESSION],
+        structured[rules::STRUCTURED_SESSION]
+    );
+    let note = json!([{"op":"node","kind":"note","text":"x"}]);
+    for (tool, arguments) in [
+        ("add", json!({"session":handle,"items":note})),
+        ("compare", json!({"session":handle})),
+        ("show", json!({"session":handle})),
+        ("conclude", json!({"session":handle,"summary":"s"})),
+        ("drop", json!({"session":handle})),
+    ] {
+        let reply = call(&service, tool, arguments).await;
+        assert_eq!(reply["result"]["isError"], false);
+        assert!(reply["result"]["structuredContent"].is_null());
+    }
+    let refused = call(&service, "start", json!({"problem":" ","kind":"verify"})).await;
+    assert_eq!(refused["result"]["isError"], true);
+    assert!(refused["result"]["structuredContent"].is_null());
 }

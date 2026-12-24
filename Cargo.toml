@@ -1,6 +1,6 @@
 [package]
 name = "parallel-thinking"
-version = "0.5.2"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Local MCP server and CLI for comparing alternatives, testing hypotheses and tracking evidence"

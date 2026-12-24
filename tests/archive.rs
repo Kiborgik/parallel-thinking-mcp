@@ -1,3 +1,5 @@
+mod support;
+
 use std::time::Instant;
 
 use parallel_thinking::archive::{Archive, CompletedSession, HistoryFilter};
@@ -100,13 +102,7 @@ fn immutable_records_expire_at_the_original_deadline() {
     assert!(saved.session.keys.is_empty());
     assert!(saved.session.id.is_empty());
     assert!(reopened.lookup(&item.id, deadline).unwrap().is_none());
-    assert_eq!(
-        reopened
-            .stats(&HistoryFilter::default(), deadline)
-            .unwrap()
-            .completions,
-        0
-    );
+    assert_eq!(support::completions(&reopened, deadline), 0);
     assert!(
         reopened
             .page(&HistoryFilter::default(), deadline, 10, None)
@@ -261,12 +257,7 @@ fn history_filters_do_not_expose_other_scopes() {
     assert_eq!(db.stats(&filter, 102).unwrap().completions, 0);
     db.delete(&first.id).unwrap();
     assert!(db.lookup(&first.id, 102).unwrap().is_none());
-    assert_eq!(
-        db.stats(&HistoryFilter::default(), 102)
-            .unwrap()
-            .completions,
-        9
-    );
+    assert_eq!(support::completions(&db, 102), 9);
 }
 
 #[test]
@@ -343,10 +334,5 @@ fn concurrent_completions_commit_independently() {
             });
         }
     });
-    assert_eq!(
-        db.stats(&HistoryFilter::default(), 102)
-            .unwrap()
-            .completions,
-        4
-    );
+    assert_eq!(support::completions(&db, 102), 4);
 }

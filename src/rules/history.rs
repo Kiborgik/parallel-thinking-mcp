@@ -1,4 +1,5 @@
 pub const HISTORY_FILE: &str = "history.sqlite";
+pub const HISTORY_ID_PREFIX: &str = "h";
 pub const HISTORY_BUSY_MS: u64 = 250;
 pub const HISTORY_PREVIEW_CHARS: usize = 100;
 pub const HISTORY_COMPRESSION_LEVEL: u8 = 3;

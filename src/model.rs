@@ -103,6 +103,31 @@ all_variants! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "lowercase")]
     #[schemars(inline)]
+    pub enum Subject {
+        Original,
+        Proposal,
+    }
+}
+
+all_variants! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    #[schemars(inline)]
+    pub enum Fit {
+        Met,
+        Failed,
+        Unknown,
+    }
+}
+
+pub fn measured(basis: Option<Basis>, subject: Option<Subject>) -> bool {
+    basis == Some(Basis::Ran) && subject != Some(Subject::Original)
+}
+
+all_variants! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    #[schemars(inline)]
     pub enum LinkKind {
         Supports,
         Contradicts,
@@ -117,6 +142,7 @@ all_variants! {
         Node,
         Criterion,
         Lens,
+        Requirement,
     }
 }
 
@@ -130,13 +156,15 @@ pub enum Ruling {
     Reject,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "lowercase")]
-#[schemars(inline)]
-pub enum VerdictKind {
-    Pick,
-    Merge,
-    Reframe,
+all_variants! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "lowercase")]
+    #[schemars(inline)]
+    pub enum VerdictKind {
+        Pick,
+        Merge,
+        Reframe,
+    }
 }
 
 all_variants! {
@@ -246,6 +274,8 @@ pub struct Revision {
     pub text: String,
     pub refs: Vec<String>,
     pub basis: Option<Basis>,
+    #[serde(default)]
+    pub subject: Option<Subject>,
     pub state: Option<AssumptionState>,
     pub row: Option<RowFields>,
 }
@@ -261,6 +291,28 @@ pub struct Criterion {
 pub struct Lens {
     pub id: String,
     pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Requirement {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Assessment {
+    pub id: String,
+    pub requirement: String,
+    pub branch: String,
+    pub fit: Fit,
+    pub reason: String,
+    #[serde(default)]
+    pub refs: Vec<String>,
+    pub basis: Option<Basis>,
+    #[serde(default)]
+    pub subject: Option<Subject>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -289,13 +341,29 @@ pub struct Node {
     pub confidence: Option<f64>,
     pub refs: Vec<String>,
     pub basis: Option<Basis>,
+    #[serde(default)]
+    pub subject: Option<Subject>,
     pub depends_on: Vec<String>,
     pub critical: bool,
     pub state: Option<AssumptionState>,
     pub check: Option<String>,
     pub row: Option<RowFields>,
     pub history: Vec<Revision>,
+    #[serde(default)]
+    pub stated_at: usize,
+    #[serde(default)]
+    pub checked_at: usize,
     pub flagged: bool,
+}
+
+impl Node {
+    pub fn measured(&self) -> bool {
+        measured(self.basis, self.subject)
+    }
+
+    pub fn ran_original(&self) -> bool {
+        self.basis == Some(Basis::Ran) && !self.measured()
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -304,6 +372,8 @@ pub struct Link {
     pub from: String,
     pub to: String,
     pub kind: LinkKind,
+    #[serde(default)]
+    pub stated_at: usize,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -370,6 +440,12 @@ impl Versus {
             && ((self.winner == one && self.loser == other)
                 || (self.winner == other && self.loser == one))
     }
+
+    pub fn current(&self, pairs: &[(String, String, String)]) -> bool {
+        pairs
+            .iter()
+            .any(|(criterion, one, other)| self.settles(criterion, one, other))
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -381,8 +457,6 @@ pub struct NudgeState {
     pub budget_nudged: bool,
     #[serde(skip)]
     pub held: Vec<(NudgeCode, Vec<String>)>,
-    #[serde(skip)]
-    pub asked: Vec<(NudgeCode, Vec<String>)>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -408,13 +482,21 @@ pub struct Session {
     pub scores: Vec<Score>,
     pub walks: Vec<Walk>,
     pub versus: Vec<Versus>,
+    #[serde(default)]
+    pub requirements: Vec<Requirement>,
+    #[serde(default)]
+    pub assessments: Vec<Assessment>,
     pub record: Option<Record>,
+    #[serde(skip)]
+    pub run_label: Option<String>,
     #[serde(skip)]
     pub keys: HashMap<String, KeyEntry>,
     #[serde(skip)]
     pub trunk_serial: usize,
     #[serde(skip)]
     pub serial: usize,
+    #[serde(skip)]
+    pub steps: usize,
     pub nudges: NudgeState,
     #[serde(skip, default = "Instant::now")]
     pub last_activity: Instant,
@@ -436,7 +518,7 @@ impl Standings<'_> {
     }
 
     pub(crate) fn leading(&self) -> Vec<String> {
-        self.highest(|_| true)
+        self.highest(|id| self.session.eligible(id))
     }
 
     pub(crate) fn leader(&self) -> Option<String> {
@@ -445,20 +527,23 @@ impl Standings<'_> {
     }
 
     pub fn challengers(&self, chosen: &str, kept: &[String]) -> Vec<(String, Option<String>)> {
-        self.highest(|id| id != chosen && !kept.iter().any(|other| other == id))
-            .into_iter()
-            .map(|id| {
-                let edge = self.session.advantage(chosen, &id);
-                (id, edge)
-            })
-            .collect()
+        self.highest(|id| {
+            id != chosen && !kept.iter().any(|other| other == id) && self.session.eligible(id)
+        })
+        .into_iter()
+        .map(|id| {
+            let edge = self.session.advantage(chosen, &id);
+            (id, edge)
+        })
+        .collect()
     }
 }
 
 impl Session {
     pub fn rival_promoted(&self, node: &Node) -> bool {
-        self.initial_kind == Kind::Verify
-            && matches!(self.kind, Kind::Debug | Kind::Decision)
+        rules::kind_rule(self.initial_kind)
+            .promotes
+            .contains(&self.kind)
             && node.kind == NodeKind::Rival
             && self
                 .branches
@@ -494,10 +579,14 @@ impl Session {
             scores: Vec::new(),
             walks: Vec::new(),
             versus: Vec::new(),
+            requirements: Vec::new(),
+            assessments: Vec::new(),
             record: None,
+            run_label: None,
             keys: HashMap::new(),
             trunk_serial: 0,
             serial: 0,
+            steps: 0,
             nudges: NudgeState::default(),
             last_activity: now,
         }
@@ -515,7 +604,7 @@ impl Session {
             .map_or_else(String::new, |id| (*id).to_string())
     }
 
-    fn names(&self, kind: IdKind) -> Vec<(&String, &String)> {
+    pub fn names(&self, kind: IdKind) -> Vec<(&String, &String)> {
         match kind {
             IdKind::Branch => self
                 .branches
@@ -531,6 +620,11 @@ impl Session {
                 .lenses
                 .iter()
                 .map(|lens| (&lens.id, &lens.text))
+                .collect(),
+            IdKind::Requirement => self
+                .requirements
+                .iter()
+                .map(|requirement| (&requirement.id, &requirement.text))
                 .collect(),
             IdKind::Node => Vec::new(),
         }
@@ -571,6 +665,7 @@ impl Session {
             IdKind::Node => self.nodes.iter().map(|n| &n.id).find(matches),
             IdKind::Criterion => self.criteria.iter().map(|c| &c.id).find(matches),
             IdKind::Lens => self.lenses.iter().map(|l| &l.id).find(matches),
+            IdKind::Requirement => self.requirements.iter().map(|r| &r.id).find(matches),
         }
         .cloned()
     }
@@ -636,6 +731,20 @@ impl Session {
         pairs
     }
 
+    pub fn prune_versus(&mut self) {
+        if self.versus.is_empty() {
+            return;
+        }
+        let pairs = self.tie_pairs();
+        self.versus.retain(|entry| entry.current(&pairs));
+    }
+
+    pub fn assessment(&self, requirement: &str, branch: &str) -> Option<&Assessment> {
+        self.assessments
+            .iter()
+            .find(|entry| entry.requirement == requirement && entry.branch == branch)
+    }
+
     pub fn open_tie_pairs(&self) -> Vec<(String, String, String)> {
         self.tie_pairs()
             .into_iter()
@@ -650,6 +759,7 @@ impl Session {
                 let rated: Vec<(&str, usize)> = self
                     .branches
                     .iter()
+                    .filter(|branch| self.eligible(&branch.id))
                     .filter_map(|branch| {
                         self.score(&criterion.id, &branch.id)
                             .map(|score| (branch.id.as_str(), rules::points(score.rating)))
@@ -780,6 +890,50 @@ impl Session {
             .collect();
         found.extend(branches);
         found
+    }
+
+    pub(crate) fn others(&self, kept: &[String]) -> Vec<&str> {
+        self.branches
+            .iter()
+            .map(|branch| branch.id.as_str())
+            .filter(|id| !kept.iter().any(|kept| kept == id))
+            .collect()
+    }
+
+    pub(crate) fn kept(&self, record: &Record) -> Vec<String> {
+        if rules::kind_rule(self.kind).names_cause {
+            record
+                .causes
+                .iter()
+                .filter_map(|id| self.node(id)?.branch.clone())
+                .collect()
+        } else {
+            record.selected()
+        }
+    }
+
+    pub(crate) fn rejected(&self, record: &Record) -> Vec<&str> {
+        let kept = self.kept(record);
+        if kept.is_empty() {
+            Vec::new()
+        } else {
+            self.others(&kept)
+        }
+    }
+
+    pub(crate) fn reached(&self, id: &str) -> Vec<String> {
+        std::iter::once(id.to_string())
+            .chain(self.affected(id))
+            .filter_map(|id| match self.node(&id) {
+                Some(node) => node.branch.clone(),
+                None => Some(id),
+            })
+            .collect()
+    }
+
+    pub(crate) fn confined(&self, id: &str, branches: &[&str]) -> bool {
+        let reached = self.reached(id);
+        !reached.is_empty() && reached.iter().all(|id| branches.contains(&id.as_str()))
     }
 
     pub fn cross_branch_links(&self) -> Vec<&Link> {

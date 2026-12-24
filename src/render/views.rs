@@ -1,23 +1,35 @@
 use std::time::{Duration, Instant};
 
-use super::record::{headline_for, hypothesis_status, record_text};
+use super::causes::cause_table;
+use super::record::{headline_for, record_text};
 use super::reply::with_footer;
 use super::{
-    ESCAPED_PIPE, INDENT, NONE, PIPE, SEPARATOR, challenge_lines, labelled, listed, open_ties,
-    problem_head, row_text, truncate, versus_heads, versus_reasoned, walk_lines,
+    ESCAPED_PIPE, INDENT, NONE, PIPE, SEPARATOR, challenge_lines, field, labelled, listed, minutes,
+    open_ties, problem_head, rival_ids, row_text, tag, truncate, versus_heads, versus_reasoned,
+    walk_lines,
 };
 use crate::engine::{Nudge, Progress};
-use crate::model::{
-    Basis, Branch, ClaimType, Kind, Link, Node, NodeKind, Revision, Session, Status, wire,
-};
+use crate::model::{Basis, Branch, IdKind, Link, Node, Revision, Session, Status, Subject, wire};
 use crate::rules::{self, label};
 use crate::stats::Stats;
 
-fn table_row(cells: &[String]) -> String {
+macro_rules! claim_details {
+    ($claim:expr) => {
+        [
+            $claim.claim_type.map(|kind| wire(&kind)),
+            field(rules::CLAIM_PREDICTION, $claim.prediction.as_ref()),
+            field(rules::CLAIM_OBSERVATION, $claim.observation.as_ref()),
+        ]
+        .into_iter()
+        .flatten()
+    };
+}
+
+pub(super) fn table_row(cells: &[String]) -> String {
     format!("| {} |", cells.join(" | "))
 }
 
-fn cell(id: &str, text: &str) -> String {
+pub(super) fn cell(id: &str, text: &str) -> String {
     format!(
         "{id} {}",
         truncate(text, rules::LABEL_WIDTH).replace(PIPE, ESCAPED_PIPE)
@@ -33,8 +45,14 @@ fn branch_column(session: &Session, cell: impl Fn(&str) -> Option<String>) -> Ve
 }
 
 fn grid(session: &Session, progress: &Progress) -> Vec<String> {
-    if session.branches.is_empty() {
-        return Vec::new();
+    let mut lines = cause_table(session, &progress.table);
+    let by_cause = !lines.is_empty();
+    let unrated = session.criteria.is_empty() && session.requirements.is_empty();
+    if session.branches.is_empty() || (by_cause && unrated) {
+        return lines;
+    }
+    if by_cause {
+        lines.push(String::new());
     }
     let mut header = vec![String::new()];
     header.extend(
@@ -43,18 +61,29 @@ fn grid(session: &Session, progress: &Progress) -> Vec<String> {
             .iter()
             .map(|branch| cell(&branch.id, &branch.label)),
     );
-    let mut lines = vec![
+    lines.extend([
         table_row(&header),
         format!("|---|{}", "---|".repeat(session.branches.len())),
-    ];
+    ]);
     for criterion in &session.criteria {
-        let mut cells = vec![cell(&criterion.id, &criterion.text)];
-        cells.extend(branch_column(session, |branch| {
-            session
-                .score(&criterion.id, branch)
-                .map(|score| wire(&score.rating))
-        }));
-        lines.push(table_row(&cells));
+        lines.push(named_row(
+            session,
+            &criterion.id,
+            &criterion.text,
+            |branch| {
+                session
+                    .score(&criterion.id, branch)
+                    .map(|score| wire(&score.rating))
+            },
+        ));
+    }
+    for requirement in &session.requirements {
+        lines.push(named_row(
+            session,
+            &requirement.id,
+            &requirement.text,
+            |branch| session.fit(&requirement.id, branch).map(|fit| wire(&fit)),
+        ));
     }
     if !session.scores.is_empty() {
         let mut row = vec![rules::TOTALS_LABEL.to_string()];
@@ -66,51 +95,81 @@ fn grid(session: &Session, progress: &Progress) -> Vec<String> {
         );
         lines.push(table_row(&row));
     }
-    if session.kind == Kind::Debug {
-        let mut row = vec![label::CAUSE.to_string()];
-        row.extend(branch_column(session, |branch| {
-            let statuses: Vec<_> = session
-                .nodes_on(Some(branch))
-                .filter(|node| node.kind == NodeKind::Hypothesis)
-                .map(|node| format!("{} {}", node.id, hypothesis_status(node, progress)))
-                .collect();
-            (!statuses.is_empty()).then(|| rules::capped(&statuses))
-        }));
-        lines.push(table_row(&row));
+    if by_cause {
+        return lines;
     }
-    for (name, value) in FOOTER {
-        let mut row = vec![name.to_string()];
-        row.extend(branch_column(session, |branch| value(session, branch)));
-        lines.push(table_row(&row));
+    for (name, value, always) in FOOTER {
+        let shown = always
+            || session
+                .branches
+                .iter()
+                .any(|branch| value(session, &branch.id).is_some());
+        if shown {
+            let mut row = vec![name.to_string()];
+            row.extend(branch_column(session, |branch| value(session, branch)));
+            lines.push(table_row(&row));
+        }
     }
     lines
 }
 
-type FooterRow = (&'static str, fn(&Session, &str) -> Option<String>);
+fn named_row(
+    session: &Session,
+    id: &str,
+    text: &str,
+    value: impl Fn(&str) -> Option<String>,
+) -> String {
+    let mut cells = vec![cell(id, text)];
+    cells.extend(branch_column(session, value));
+    table_row(&cells)
+}
 
-const FOOTER: [FooterRow; 3] = [
-    (label::NODES, |session, branch| {
-        Some(session.count_on(branch, None).to_string())
-    }),
-    (label::REFS_BY_BASIS, |session, branch| {
-        let counts: Vec<String> = Basis::ALL
-            .iter()
-            .map(|basis| {
-                session
-                    .nodes_on(Some(branch))
-                    .filter(|node| node.basis == Some(*basis))
-                    .count()
-                    .to_string()
-            })
-            .collect();
-        Some(counts.join("/"))
-    }),
-    (label::CONFIDENCE, |session, branch| {
-        session
-            .branch(branch)
-            .and_then(|found| found.confidence)
-            .map(|value| value.to_string())
-    }),
+type FooterRow = (&'static str, fn(&Session, &str) -> Option<String>, bool);
+
+const FOOTER: [FooterRow; 4] = [
+    (
+        label::NODES,
+        |session, branch| Some(session.count_on(branch, None).to_string()),
+        true,
+    ),
+    (
+        label::REFS_BY_BASIS,
+        |session, branch| {
+            let counts: Vec<String> = Basis::ALL
+                .iter()
+                .map(|basis| {
+                    session
+                        .nodes_on(Some(branch))
+                        .filter(|node| node.basis == Some(*basis) && !node.ran_original())
+                        .count()
+                        .to_string()
+                })
+                .collect();
+            Some(counts.join("/"))
+        },
+        true,
+    ),
+    (
+        rules::ORIGINAL_RUNS_ROW,
+        |session, branch| {
+            let count = session
+                .nodes_on(Some(branch))
+                .filter(|node| node.ran_original())
+                .count();
+            (count > 0).then(|| count.to_string())
+        },
+        false,
+    ),
+    (
+        label::CONFIDENCE,
+        |session, branch| {
+            session
+                .branch(branch)
+                .and_then(|found| found.confidence)
+                .map(|value| value.to_string())
+        },
+        true,
+    ),
 ];
 
 pub(super) fn link_lines<'a>(links: impl IntoIterator<Item = &'a Link>) -> Vec<String> {
@@ -125,6 +184,7 @@ fn open_assumptions(session: &Session, progress: &Progress) -> Vec<String> {
         .unverified
         .iter()
         .filter_map(|id| session.node(id))
+        .filter(|node| node.critical || progress.table.row(&node.id).is_none())
         .map(|node| {
             let critical = if node.critical {
                 format!(" ({})", label::CRITICAL)
@@ -165,12 +225,13 @@ pub(super) fn score_lines(session: &Session) -> Vec<String> {
 pub fn compare(session: &Session, progress: &Progress, nudge: Option<&Nudge>) -> String {
     let mut lines = super::record::qualification(session, &progress.gaps);
     lines.extend(grid(session, progress));
-    lines.extend(listed(
-        label::LINKS,
-        &link_lines(session.cross_branch_links()),
-    ));
+    let table = &progress.table;
+    let mut links = session.cross_branch_links();
+    links.retain(|link| table.row(&link.from).is_none() || table.cause(&link.to).is_none());
+    lines.extend(listed(label::LINKS, &link_lines(links)));
     lines.extend(listed(label::VERSUS, &versus_heads(session)));
     lines.extend(listed(label::TIES, &open_ties(session)));
+    lines.extend(challenge_lines(session, true));
     lines.extend(listed(label::OPEN, &open_assumptions(session, progress)));
     super::reply::grid_footer(lines, progress, nudge)
 }
@@ -182,11 +243,7 @@ pub fn list_line(session: &Session, now: Instant, concluded_ttl: Duration) -> St
             "{SEPARATOR}{}",
             rules::fill(
                 rules::EXPIRES_IN,
-                &[concluded_ttl
-                    .saturating_sub(idle)
-                    .as_secs()
-                    .div_ceil(60)
-                    .to_string()]
+                &[minutes(concluded_ttl.saturating_sub(idle)).to_string()]
             )
         )
     } else {
@@ -222,21 +279,22 @@ fn header(session: &Session) -> Vec<String> {
             format!("{} {}{late}", criterion.id, criterion.text)
         })
         .collect();
-    let lenses: Vec<String> = session
-        .lenses
-        .iter()
-        .map(|lens| format!("{} {}", lens.id, lens.text))
-        .collect();
-    let handle = if session.id.is_empty() {
-        String::new()
-    } else {
-        format!("{} ", session.id)
+    let listing = |kind: IdKind| -> Vec<String> {
+        session
+            .names(kind)
+            .into_iter()
+            .map(|(id, text)| format!("{id} {text}"))
+            .collect()
     };
-    let mut lines = vec![format!(
-        "{handle}{} {}{SEPARATOR}{}",
-        wire(&session.kind),
-        wire(&session.status),
-        session.client.as_deref().unwrap_or(NONE)
+    let handle = super::handle(session).map_or_else(String::new, |id| format!("{id} "));
+    let mut lines = vec![super::with_labels(
+        session,
+        format!(
+            "{handle}{} {}{SEPARATOR}{}",
+            wire(&session.kind),
+            wire(&session.status),
+            session.client.as_deref().unwrap_or(NONE)
+        ),
     )];
     if session.kind != session.initial_kind {
         lines.push(format!(
@@ -246,7 +304,11 @@ fn header(session: &Session) -> Vec<String> {
         ));
     }
     lines.extend(labelled(label::CRITERIA, &criteria));
-    lines.extend(labelled(label::LENSES, &lenses));
+    lines.extend(labelled(
+        rules::REQUIREMENTS_LABEL,
+        &listing(IdKind::Requirement),
+    ));
+    lines.extend(labelled(label::LENSES, &listing(IdKind::Lens)));
     lines
 }
 
@@ -257,17 +319,8 @@ fn branch_line(session: &Session, id: &str, flagged: &[String]) -> Option<String
             label::NODES,
             session.count_on(&branch.id, None)
         )];
-        tags.extend(
-            branch
-                .confidence
-                .map(|value| format!("{} {value}", label::CONFIDENCE)),
-        );
-        tags.extend(
-            branch
-                .from
-                .as_ref()
-                .map(|from| format!("{} {from}", label::FROM)),
-        );
+        tags.extend(tag(label::CONFIDENCE, branch.confidence));
+        tags.extend(tag(label::FROM, branch.from.as_ref()));
         if flagged.contains(&branch.id) {
             tags.push(label::FLAGGED.to_string());
         }
@@ -285,7 +338,8 @@ pub fn brief(session: &Session, progress: &Progress) -> String {
     let rendered = brief_with_gaps(session, progress, &progress.gaps);
     let budget = rules::BRIEF_BUDGET_BASE
         + session.branches.len() * rules::BRIEF_BUDGET_PER_BRANCH
-        + (session.criteria.len() + session.lenses.len()) * rules::BRIEF_BUDGET_PER_NAME;
+        + (session.criteria.len() + session.lenses.len() + session.requirements.len())
+            * rules::BRIEF_BUDGET_PER_NAME;
     if rendered.len() <= budget || progress.gaps.is_empty() {
         return rendered;
     }
@@ -383,13 +437,7 @@ fn brief_with_gaps(session: &Session, progress: &Progress, gaps: &[String]) -> S
     lines.extend(challenge_lines(session, true));
     lines.extend(listed(label::OPEN, &progress.unverified));
     for (label, excluded) in [(rules::VIABLE_RIVALS, false), (label::RIVALS, true)] {
-        let ids: Vec<_> = session
-            .nodes_of(NodeKind::Rival)
-            .filter(|node| !session.rival_promoted(node))
-            .filter(|node| session.rival_valid(node) == excluded)
-            .map(|node| node.id.clone())
-            .collect();
-        lines.extend(listed(label, &ids));
+        lines.extend(listed(label, &rival_ids(session, excluded)));
     }
     lines.extend(
         session
@@ -412,12 +460,8 @@ fn revision_line(revision: &Revision) -> String {
         .map(|state| format!(" ({})", wire(&state)))
         .unwrap_or_default();
     let mut parts = vec![format!("{}{state}: {}", label::WAS, revision.text)];
-    parts.extend(claim_details(
-        revision.claim_type,
-        revision.prediction.as_deref(),
-        revision.observation.as_deref(),
-    ));
-    parts.extend(refs_part(&revision.refs, revision.basis));
+    parts.extend(claim_details!(revision));
+    parts.extend(refs_part(&revision.refs, revision.basis, revision.subject));
     parts.extend(revision.row.as_ref().map(row_text));
     parts.retain(|part| !part.is_empty());
     parts.join(SEPARATOR)
@@ -496,7 +540,7 @@ pub fn archived(session: &Session, as_markdown: bool) -> String {
 pub fn full(session: &Session, progress: &Progress) -> String {
     let mut lines = header(session);
     lines.insert(1, format!("{}: {}", label::PROBLEM, session.problem));
-    let record = record_text(session, progress, false);
+    let record = record_text(session, progress);
     if !record.is_empty() {
         lines.push(record);
     }
@@ -522,15 +566,18 @@ pub fn markdown(session: &Session, progress: &Progress) -> String {
         lines.push(String::new());
     }
     lines.extend(header(session).iter().map(bullet));
-    let record = record_text(session, progress, false);
+    let record = record_text(session, progress);
     if !record.is_empty() {
         lines.push(format!("\n## {}\n", label::RECORD));
         lines.extend(record.lines().map(|line| format!("- {line}")));
     }
     lines.push(format!("\n## {}\n", label::BRANCHES));
     lines.extend(tree(session, &progress.flagged_branches).iter().map(bullet));
-    lines.push(format!("\n## {}\n", label::GRID));
-    lines.extend(grid(session, progress));
+    let grid = grid(session, progress);
+    if !grid.is_empty() {
+        lines.push(format!("\n## {}\n", label::GRID));
+        lines.extend(grid);
+    }
     lines.push(String::new());
     lines.extend(notes_below_grid(session));
     lines.push(String::new());
@@ -556,35 +603,20 @@ pub fn branch(session: &Session, id: &str, progress: &Progress) -> Option<String
     Some(with_footer(lines, progress, None))
 }
 
-fn claim_details(
-    claim_type: Option<ClaimType>,
-    prediction: Option<&str>,
-    observation: Option<&str>,
-) -> Vec<String> {
-    let mut parts = Vec::new();
-    parts.extend(claim_type.map(|kind| wire(&kind)));
-    parts.extend(prediction.map(|value| format!("{}: {value}", rules::CLAIM_PREDICTION)));
-    parts.extend(observation.map(|value| format!("{}: {value}", rules::CLAIM_OBSERVATION)));
-    parts
-}
-
 pub(super) fn node_line(session: &Session, node: &Node) -> String {
     let mut tags: Vec<String> = Vec::new();
     tags.extend(session.check_state(node).map(|state| wire(&state)));
     if node.critical {
         tags.push(label::CRITICAL.to_string());
     }
-    tags.extend(
-        node.confidence
-            .map(|value| format!("{} {value}", label::CONFIDENCE)),
-    );
+    tags.extend(tag(label::CONFIDENCE, node.confidence));
     if node.flagged {
         tags.push(label::FLAGGED.to_string());
     }
     let tags = if tags.is_empty() {
         String::new()
     } else {
-        format!(" ({})", tags.join(", "))
+        format!(" ({})", tags.join(rules::ID_SEPARATOR))
     };
     let mut parts = vec![format!(
         "{} {}{tags}: {}",
@@ -592,41 +624,36 @@ pub(super) fn node_line(session: &Session, node: &Node) -> String {
         wire(&node.kind),
         node.text
     )];
-    parts.extend(claim_details(
-        node.claim_type,
-        node.prediction.as_deref(),
-        node.observation.as_deref(),
-    ));
-    parts.extend(
-        node.answer_to
-            .as_ref()
-            .map(|id| format!("{} {id}", rules::ANSWERS_LABEL)),
-    );
-    parts.extend(
-        node.over
-            .as_ref()
-            .map(|id| format!("{} {id}", rules::OVER_LABEL)),
-    );
+    parts.extend(claim_details!(node));
+    parts.extend(tag(rules::ANSWERS_LABEL, node.answer_to.as_ref()));
+    parts.extend(tag(rules::OVER_LABEL, node.over.as_ref()));
     parts.extend(labelled(label::RESTS_ON, &node.depends_on));
-    parts.extend(
-        node.check
-            .as_ref()
-            .map(|check| format!("{}: {check}", label::CHECK)),
-    );
-    parts.extend(refs_part(&node.refs, node.basis));
+    parts.extend(field(label::CHECK, node.check.as_ref()));
+    parts.extend(refs_part(&node.refs, node.basis, node.subject));
     parts.extend(node.row.as_ref().map(row_text));
     parts.retain(|part| !part.is_empty());
     parts.join(SEPARATOR)
 }
 
-fn refs_part(refs: &[String], basis: Option<Basis>) -> Option<String> {
+fn refs_part(refs: &[String], basis: Option<Basis>, subject: Option<Subject>) -> Option<String> {
+    let qualifier: Vec<String> = basis
+        .map(|basis| wire(&basis))
+        .into_iter()
+        .chain(
+            subject
+                .filter(|subject| *subject == Subject::Original)
+                .map(|subject| wire(&subject)),
+        )
+        .collect();
+    let qualified = qualifier.join(rules::ID_SEPARATOR);
     if refs.is_empty() {
-        return basis.map(|basis| wire(&basis));
+        return (!qualifier.is_empty()).then_some(qualified);
     }
-    let name = basis.map_or_else(
-        || label::REFS.to_string(),
-        |basis| format!("{} ({})", label::REFS, wire(&basis)),
-    );
+    let name = if qualifier.is_empty() {
+        label::REFS.to_string()
+    } else {
+        format!("{} ({qualified})", label::REFS)
+    };
     labelled(&name, refs)
 }
 

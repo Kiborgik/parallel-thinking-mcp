@@ -7,12 +7,12 @@
     "url": "https://github.com/Kiborgik/parallel-thinking-mcp",
     "source": "github"
   },
-  "version": "0.5.2",
+  "version": "0.6.0",
   "packages": [
     {
       "registryType": "cargo",
       "identifier": "parallel-thinking",
-      "version": "0.5.2",
+      "version": "0.6.0",
       "packageArguments": [
         { "type": "positional", "value": "serve" }
       ],

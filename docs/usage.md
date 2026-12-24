@@ -7,7 +7,7 @@ runs the checks and decides whether the references justify its conclusion.
 ## Run locally
 
 **From a release.** Download the [archive for your platform](https://github.com/Kiborgik/parallel-thinking-mcp/releases).
-Choose `aarch64-apple-darwin` for Apple silicon or `x86_64-apple-darwin` for Intel Macs.
+Choose `x86_64-apple-darwin` for Intel Macs. On Apple silicon, build from source as shown below.
 The Windows ZIP and Linux tarball target x86-64. With the GitHub CLI you can verify the
 download before extracting it. Replace `ARCHIVE` with the file you downloaded.
 
@@ -49,7 +49,7 @@ The [disk and CPU example](evidence.md#try-it-with-your-agent) shows how to reop
 | Kind | Use it for | Evidence to supply |
 | --- | --- | --- |
 | `verify` | One observation can settle the issue | A rival, its prediction and a conflicting observation |
-| `decision` | Several answers remain plausible | Criteria, evidence and scores per branch, reasons and a reversal condition |
+| `decision` | Several answers remain plausible | Criteria, evidence and scores per branch, any must-have requirements with an assessment per branch, reasons and a reversal condition |
 | `debug` | The cause is unknown | Linked predictions and observed checks for the competing hypotheses |
 | `findings` | Several issues need rulings | A grounded row per issue, including its cause and disposition |
 | `review` | A scope needs multiple perspectives | A cited walk per lens and complete, grounded rows for any findings |
@@ -99,16 +99,77 @@ on the rival. If several alternatives survive, promote the session to a decision
 - `add` applies the whole list in order or rejects it. For a large batch, put
   `"preflight": true` beside `items`. Validation reserves nothing. Submit the full list again
   without the flag. Another write can change the result in between.
-- Retry an unchanged item with the same word key. Use a new key for a new item.
+- A refusal names the item and field and ends with one valid example. Fix the item and resend.
+- Create each item's word key once, before the first send. If a reply is lost, resend the same
+  item with the same key and you get the same IDs back. Use a new key for a new item.
   Link a result to a node such as `A1`. Its branch is `A`.
 - Use `compare` for ratings, ties and checks. It can issue a tracked question.
-  Only pairs tied for the highest rating on a criterion can use `versus`.
+  Only pairs tied for the highest rating on a criterion can use `versus`. An option that fails a
+  requirement is out and never ties.
 - Use `show` with `view` set to `brief`, `full` or `branch`. Supply `branch` for a branch view.
   A question ID belongs to a specific subject. Omit `answer_to` for unrelated observations.
+- If the strongest rival wins no criterion, say why in a grounded note or evidence on your pick with `over`
+  naming the rival. `conclude` refuses the pick without it, shows the item to send and keeps the session open.
+- Add `"require_resolved": true` when you send `add` and `conclude` together. You will not see the reply in
+  between, and a plain close cannot be reopened.
 - A normal conclusion can be **resolved**, **provisional** or **inconclusive**.
   These describe the submitted support. Verify the underlying evidence yourself.
   To finish without a recommendation, omit the guard and send `inconclusive: true` plus
   `check_items` or `owner_questions` and no winner. A closed session cannot be edited.
+- The close reply names the outcome, gaps, answer and open checks. Use `show` with `full` for the record.
+
+## Debug with a truth table
+
+Write statements that are true or false and link each to the causes. `supports` means the cause predicts
+it, `contradicts` means the cause predicts the opposite, and no link means the cause says nothing.
+
+```json
+{"op":"node","key":"direct","kind":"assumption","text":"a direct request is slow","check":"time 20 requests","supports":["A1"],"contradicts":["B1"]}
+```
+
+Send `verified` or `falsified` only when the check ran and reached the code it tests. Otherwise send
+`inconclusive`: a broken check must not rule out a good cause.
+
+A good check flips one condition of the failing case and runs it again. If it still fails, every cause that
+needs that condition is out.
+
+One result rules out every cause that predicted otherwise, and the reply names the statement that did it.
+Correct that statement and the cause returns. A known fact, sent as grounded `evidence`, can rule a cause
+out but never prove one. An open check does not hold back a proven cause unless you mark it `critical`.
+Rewording a cause drops its support until a new run earns it.
+
+Ruled out means a cause cannot explain the failure on its own. When every cause is out, add the missing one
+or two of them together as one cause. A cause or link added after a result needs a new run: any story can be made
+to fit results that are already known. The table assumes a result stays the same, so for a flaky failure
+write statements about many runs, such as "fails at least once in 20 runs". After a code change write a new
+statement. Repeating the old check would rule out the cause you just fixed; the reply warns when a result
+flips. The reply names the open check that separates the remaining causes best, and
+`compare` shows the whole table. Keep one session open for the whole bug.
+
+## Requirements, runs and challenges
+
+**Requirements.** List what every acceptable option must do in `requirements` at `start` or with
+`{"op":"requirement","text":"reuse previews"}`. Then assess each branch:
+
+```json
+{"op":"assess","requirement":"r1","branch":"B","fit":"failed","reason":"replays from tick 0","refs":["design.md:12"],"basis":"read"}
+```
+
+`met` and `failed` need evidence. `unknown` does not. An option that fails a requirement cannot
+lead or win on points. A pick must meet every requirement, and a merge must meet each one
+through one of its parts. Otherwise the result stays provisional.
+
+**Runs.** Say what a run tested. Use `"subject":"original"` for the current program and
+`"subject":"proposal"` for the branch's own change. On a decision branch a run must say which.
+Only a proposal run counts as measuring that option.
+
+**Challenges.** Each question is marked **required** or **optional**. Required ones must be
+answered before a guarded close. Answer an optional run question with a run, or leave it open.
+An open optional question does not block the close.
+
+**Handles and labels.** `start` also returns the handle and reply as `structuredContent`.
+The reply shows your `project` and `milestone`. Without a milestone it shows a short run label
+such as `run-maple-482`. Labels name a run. Only the exact handle opens it.
 
 ## Privacy and history
 

@@ -6,6 +6,11 @@ fn commit(session: &mut Session, items: Value) {
     engine::answered(session, &applied.changes, None);
 }
 
+fn every_question_is(session: &Session, state: ChallengeState) -> bool {
+    let mut questions = session.nudges.challenges.iter();
+    questions.all(|question| question.state == state)
+}
+
 #[test]
 fn a_guarded_refusal_does_not_spend_question_credit() {
     let mut session = decision();
@@ -26,7 +31,7 @@ fn a_guarded_refusal_does_not_spend_question_credit() {
         &mut session,
         json!([
             {"op":"revise","node":"A1","refs":["read"],"basis":"read"},
-            {"op":"revise","node":"B1","refs":["run"],"basis":"ran"}
+            {"op":"revise","node":"B1","refs":["run"],"basis":"ran","subject":"proposal"}
         ]),
     );
     conclude(&mut session, input, Instant::now()).unwrap();
@@ -151,7 +156,7 @@ fn answers_require_the_asked_target() {
     let critical = asked[1].id.clone();
     assert_ne!(run, critical);
     let other = json!([
-        {"op":"node","kind":"evidence","branch":"B","text":"bench","basis":"ran","refs":["b"]},
+        {"op":"node","kind":"evidence","branch":"B","text":"bench","basis":"ran","subject":"proposal","refs":["b"]},
         {"op":"node","kind":"assumption","text":"low writes"},
         {"op":"check","node":"n2","result":"verified","basis":"ran","ref":"measure"},
         {"op":"node","kind":"note","text":"unrelated"},
@@ -160,7 +165,7 @@ fn answers_require_the_asked_target() {
     commit(&mut session, other);
     for invalid in [
         json!([{"op":"check","node":"n1","result":"verified","basis":"ran","ref":"reads"}, {"op":"check","node":"n2","result":"verified","basis":"ran","ref":"reads","answer_to":critical}]),
-        json!([{"op":"node","kind":"evidence","branch":"B","text":"bench","basis":"ran","refs":["b"],"answer_to":run}]),
+        json!([{"op":"node","kind":"evidence","branch":"B","text":"bench","basis":"ran","subject":"proposal","refs":["b"],"answer_to":run}]),
         json!([{"op":"node","kind":"note","text":"x","answer_to":"unknown"}]),
     ] {
         assert_eq!(refusal_of(&mut session, invalid), RefusalCode::BadItem);
@@ -169,14 +174,8 @@ fn answers_require_the_asked_target() {
         session.node("n1").unwrap().state,
         Some(AssumptionState::Unverified)
     );
-    assert!(
-        session
-            .nudges
-            .challenges
-            .iter()
-            .all(|q| q.state == ChallengeState::Open)
-    );
-    let answer = json!([{"op":"node","key":"tested","kind":"evidence","branch":"A","text":"bench","basis":"ran","refs":["a"],"answer_to":run}]);
+    assert!(every_question_is(&session, ChallengeState::Open));
+    let answer = json!([{"op":"node","key":"tested","kind":"evidence","branch":"A","text":"bench","basis":"ran","subject":"proposal","refs":["a"],"answer_to":run}]);
     commit(&mut session, answer.clone());
     commit(&mut session, answer);
     assert_eq!(session.nudges.challenges[0].state, ChallengeState::Answered);
@@ -187,13 +186,7 @@ fn answers_require_the_asked_target() {
     );
     conclude(&mut session, verdict(), Instant::now()).unwrap();
     assert_eq!(session.nudges.challenges.len(), 2);
-    assert!(
-        session
-            .nudges
-            .challenges
-            .iter()
-            .all(|q| q.state == ChallengeState::Answered)
-    );
+    assert!(every_question_is(&session, ChallengeState::Answered));
 }
 
 #[test]
@@ -227,7 +220,7 @@ fn a_flip_answers_only_the_selected_hypothetical() {
     items.as_array_mut().unwrap().remove(2);
     add(&mut session, items).unwrap();
     add(&mut session, led_by_a()).unwrap();
-    add(&mut session, json!([{"op":"node","kind":"evidence","branch":"A","text":"bench","refs":["r"],"basis":"ran"}])).unwrap();
+    add(&mut session, json!([{"op":"node","kind":"evidence","branch":"A","text":"bench","refs":["r"],"basis":"ran","subject":"proposal"}])).unwrap();
     assert_eq!(
         compare_nudge(&mut session),
         Some(NudgeCode::NoCounterEvidence)
@@ -247,7 +240,7 @@ fn a_flip_answers_only_the_selected_hypothetical() {
     commit(
         &mut linked,
         json!([
-            {"op":"node","branch":"B","kind":"evidence","text":"second bench","basis":"ran","refs":["bench2"]},
+            {"op":"node","branch":"B","kind":"evidence","text":"second bench","basis":"ran","subject":"proposal","refs":["bench2"]},
             {"op":"link","from":"B2","to":"A1","relation":"contradicts"}
         ]),
     );
@@ -271,24 +264,94 @@ fn narrow_decision() -> Session {
     )
 }
 
-fn pick_a(session: &mut Session) -> Outcome {
-    let input = verdict_of(json!({
-        "summary":"pick disk","verdict":"pick","chosen":"A",
-        "reasons":[{"criterion":"c1","reason":"storage"}],
-        "traps":[{"branch":"B","trap":"volatile"}],"flip":"durable memory"
-    }));
-    conclude(session, input, Instant::now()).unwrap();
+fn picked(session: &mut Session, chosen: &str, rejected: &str) -> Outcome {
+    conclude(session, pick(chosen, rejected, false), Instant::now()).unwrap();
     session.record.as_ref().unwrap().outcome
 }
 
+fn pick_a(session: &mut Session) -> Outcome {
+    picked(session, "A", "B")
+}
+
+fn waits_for_its_note(session: &Session) -> bool {
+    conclude(&mut session.clone(), pick("A", "B", false), Instant::now())
+        .is_err_and(|refusal| refusal.code == RefusalCode::VerdictIncomplete)
+}
+
+fn disproved(dependents: Value) -> Session {
+    let mut session = narrow_decision();
+    add(
+        &mut session,
+        json!([
+            {"op":"node","branch":"A","kind":"evidence","text":"bench","basis":"ran","subject":"proposal","refs":["a"]},
+            {"op":"node","branch":"A","over":"B","kind":"note","text":"cost decides","basis":"read","refs":["policy"]},
+            {"op":"node","key":"writes-rare","kind":"assumption","text":"low load"},
+            {"op":"score","criterion":"c1","branch":"A","rating":"strong","reason":"cheap"},
+            {"op":"score","criterion":"c1","branch":"B","rating":"weak","reason":"load is high"}
+        ]),
+    )
+    .unwrap();
+    add(&mut session, dependents).unwrap();
+    assert_eq!(
+        nudge_after(&mut session, falsify()),
+        Some(NudgeCode::FalsifiedDependency)
+    );
+    session
+}
+
+fn blocked_by_a_false_premise(session: &Session, chosen: &str, rejected: &str) -> bool {
+    conclude(
+        &mut session.clone(),
+        pick(chosen, rejected, true),
+        Instant::now(),
+    )
+    .is_err_and(|refusal| {
+        refusal.code == RefusalCode::Unresolved && refusal.args[0].contains(rules::GAP_INVALID)
+    })
+}
+
 #[test]
-fn failed_dependency_is_material_with_or_without_compare() {
+fn a_disproved_option_does_not_block_the_one_that_beats_it() {
+    for dependents in [
+        json!([{"op":"node","branch":"B","kind":"evidence","text":"fast","depends_on":["writes-rare"]}]),
+        json!([
+            {"op":"node","key":"cheap-io","kind":"assumption","text":"io is cheap","depends_on":["writes-rare"]},
+            {"op":"node","branch":"B","kind":"evidence","text":"fast","depends_on":["cheap-io"]}
+        ]),
+    ] {
+        let mut session = disproved(dependents);
+        assert!(blocked_by_a_false_premise(&session, "B", "A"));
+        conclude(&mut session, pick("A", "B", true), Instant::now()).unwrap();
+        assert_eq!(
+            session.nudges.challenges[0].state,
+            ChallengeState::Superseded
+        );
+        let flagged = session.record.unwrap().flagged;
+        assert!(flagged.contains(&"B1".to_string()));
+    }
+}
+
+#[test]
+fn a_false_premise_under_kept_or_shared_work_still_blocks_a_guarded_pick() {
+    for kept in [
+        json!({"op":"node","branch":"A","kind":"evidence","text":"cheap","depends_on":["writes-rare"]}),
+        json!({"op":"node","kind":"evidence","text":"every store is fast","depends_on":["writes-rare"]}),
+        json!({"op":"node","branch":"B","kind":"evidence","text":"cheap","depends_on":["writes-rare"],"supports":["A1"]}),
+    ] {
+        let rejected = json!({"op":"node","branch":"B","kind":"evidence","text":"fast","basis":"read","refs":["b"]});
+        let session = disproved(json!([rejected, kept]));
+        assert!(blocked_by_a_false_premise(&session, "A", "B"));
+    }
+}
+
+#[test]
+fn a_failed_premise_under_the_pick_is_material_with_or_without_compare() {
     for compare in [false, true] {
         let mut session = narrow_decision();
         commit(
             &mut session,
             json!([
-                {"op":"node","branch":"A","kind":"evidence","text":"bench","basis":"ran","refs":["a"]},
+                {"op":"node","branch":"A","kind":"evidence","text":"bench","basis":"ran","subject":"proposal","refs":["a"]},
                 {"op":"node","kind":"assumption","text":"low load"},
                 {"op":"node","branch":"B","kind":"evidence","text":"fast","depends_on":["n1"]}
             ]),
@@ -314,7 +377,67 @@ fn failed_dependency_is_material_with_or_without_compare() {
             asked.map(|q| q.code),
             (!compare).then_some(NudgeCode::FalsifiedDependency)
         );
-        assert_eq!(pick_a(&mut session), Outcome::Provisional);
+        let note = rules::fill(rules::RIVAL_NOTE, &["B", "A"]);
+        add_one(&mut session, serde_json::from_str(&note).unwrap());
+        assert_eq!(picked(&mut session, "B", "A"), Outcome::Provisional);
+    }
+}
+
+fn unexplained_rival() -> Session {
+    let mut session = narrow_decision();
+    commit(
+        &mut session,
+        json!([
+            {"op":"node","branch":"A","kind":"evidence","text":"bench","basis":"ran","subject":"proposal","refs":["a"]},
+            {"op":"node","branch":"B","kind":"note","text":"fast","basis":"read","refs":["b"]},
+            {"op":"score","criterion":"c1","branch":"A","rating":"mixed","reason":"slow"},
+            {"op":"score","criterion":"c1","branch":"B","rating":"weak","reason":"volatile"}
+        ]),
+    );
+    session
+}
+
+#[test]
+fn a_pick_over_a_rival_that_wins_nothing_waits_for_its_note() {
+    let note = rules::fill(rules::RIVAL_NOTE, &["A", "B"]);
+    for guarded in [false, true] {
+        let mut session = unexplained_rival();
+        let refusal = conclude(&mut session, pick("A", "B", guarded), Instant::now()).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::VerdictIncomplete);
+        assert!(refusal.args[0].contains(&note));
+        assert!(session.record.is_none());
+        add_one(&mut session, serde_json::from_str(&note).unwrap());
+        conclude(&mut session, pick("A", "B", guarded), Instant::now()).unwrap();
+        assert_eq!(session.record.unwrap().outcome, Outcome::Resolved);
+    }
+}
+
+#[test]
+fn a_full_session_closes_without_the_note_and_keeps_the_gap() {
+    let mut session = unexplained_rival();
+    let full = session.nodes.len();
+    engine::conclude(&mut session, pick("A", "B", false), full, Instant::now()).unwrap();
+    let record = session.record.unwrap();
+    assert_eq!(record.outcome, Outcome::Provisional);
+    let gap = rules::fill(rules::RIVAL_GAP, &["A", "B"]);
+    assert!(record.gaps.contains(&gap));
+}
+
+#[test]
+fn grounded_evidence_over_a_rival_settles_the_comparison_like_a_note() {
+    for kind in ["note", "evidence"] {
+        let mut session = narrow_decision();
+        commit(
+            &mut session,
+            json!([
+                {"op":"node","branch":"A","kind":"evidence","text":"bench","basis":"ran","subject":"proposal","refs":["a"]},
+                {"op":"node","branch":"B","kind":"note","text":"fast","basis":"read","refs":["b"]},
+                {"op":"score","criterion":"c1","branch":"A","rating":"mixed","reason":"slow"},
+                {"op":"score","criterion":"c1","branch":"B","rating":"weak","reason":"volatile"},
+                {"op":"node","branch":"A","kind":kind,"over":"B","text":"only cost counts","basis":"read","refs":["rule"]}
+            ]),
+        );
+        assert_eq!(pick_a(&mut session), Outcome::Resolved, "{kind}");
     }
 }
 
@@ -326,7 +449,7 @@ fn a_grounded_comparison_note_can_precede_the_question() {
             commit(
                 &mut session,
                 json!([
-                    {"op":"node","branch":"A","kind":"evidence","text":"bench","basis":"ran","refs":["a"]},
+                    {"op":"node","branch":"A","kind":"evidence","text":"bench","basis":"ran","subject":"proposal","refs":["a"]},
                     {"op":"node","branch":"B","kind":"note","text":"fast","basis":"read","refs":["b"]},
                     {"op":"score","criterion":"c1","branch":"A","rating":rating,"reason":"slow"},
                     {"op":"score","criterion":"c1","branch":"B","rating":"weak","reason":"volatile"}
@@ -342,19 +465,19 @@ fn a_grounded_comparison_note_can_precede_the_question() {
                     })
                 );
             }
-            assert_eq!(pick_a(&mut session.clone()), Outcome::Provisional);
+            assert!(waits_for_its_note(&session));
             let mut generic = session.clone();
             commit(
                 &mut generic,
-                json!([{"op":"node","branch":"B","kind":"evidence","text":"fast","refs":["bench"],"basis":"ran"}]),
+                json!([{"op":"node","branch":"B","kind":"evidence","text":"fast","refs":["bench"],"basis":"ran","subject":"proposal"}]),
             );
-            assert_eq!(pick_a(&mut generic), Outcome::Provisional);
+            assert!(waits_for_its_note(&generic));
             let mut reversed = session.clone();
             commit(
                 &mut reversed,
                 json!([{"op":"node","branch":"B","kind":"note","over":"A","text":"other","basis":"read","refs":["rule"]}]),
             );
-            assert_eq!(pick_a(&mut reversed), Outcome::Provisional);
+            assert!(waits_for_its_note(&reversed));
             commit(
                 &mut session,
                 json!([{"op":"node","branch":"A","kind":"note","over":"B","text":"only cost counts","basis":"read","refs":["rule"]}]),
@@ -371,7 +494,7 @@ fn a_grounded_comparison_note_can_precede_the_question() {
                 &mut changed,
                 json!([{"op":"revise","node":"A2","text":"criteria changed"}]),
             );
-            assert_eq!(pick_a(&mut changed), Outcome::Provisional);
+            assert!(waits_for_its_note(&changed));
             assert_eq!(pick_a(&mut session), Outcome::Resolved);
         }
     }
@@ -403,7 +526,7 @@ fn unsupported_contradictions_leave_the_question_open() {
         commit(
             &mut session,
             json!([
-                {"op":"node","branch":"A","kind":"evidence","text":"bench","basis":"ran","refs":["a"]},
+                {"op":"node","branch":"A","kind":"evidence","text":"bench","basis":"ran","subject":"proposal","refs":["a"]},
                 {"op":"node","branch":"B","kind":kind,"text":"rival"},
                 {"op":"score","criterion":"c1","branch":"A","rating":"mixed","reason":"slow"},
                 {"op":"score","criterion":"c1","branch":"B","rating":"weak","reason":"volatile"}
@@ -423,6 +546,11 @@ fn unsupported_contradictions_leave_the_question_open() {
         commit(&mut session, link);
         assert_eq!(session.nudges.challenges[0].state, ChallengeState::Open);
         let mut flipped = session.clone();
+        let note = rules::fill(rules::RIVAL_NOTE, &["A", "B"]);
+        commit(
+            &mut flipped,
+            json!([serde_json::from_str::<Value>(&note).unwrap()]),
+        );
         assert_eq!(pick_a(&mut flipped), Outcome::Provisional);
         assert_eq!(flipped.nudges.challenges[0].state, ChallengeState::Answered);
         assert_eq!(flipped.nudges.challenges[0].answered_by, None);
@@ -582,24 +710,12 @@ fn linked_run_answers_both_leader_and_confidence() {
         &mut session,
         json!([{"op":"node","kind":"evidence","text":"bench","refs":["r"],"basis":"ran"}]),
     );
-    assert!(
-        session
-            .nudges
-            .challenges
-            .iter()
-            .all(|q| q.state == ChallengeState::Open)
-    );
+    assert!(every_question_is(&session, ChallengeState::Open));
     commit(
         &mut session,
         json!([{"op":"link","from":"n1","to":"A1","relation":"supports"}]),
     );
-    assert!(
-        session
-            .nudges
-            .challenges
-            .iter()
-            .all(|q| q.state == ChallengeState::Answered)
-    );
+    assert!(every_question_is(&session, ChallengeState::Answered));
 }
 
 #[test]

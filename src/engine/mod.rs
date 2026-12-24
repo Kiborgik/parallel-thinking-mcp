@@ -2,15 +2,17 @@ mod apply;
 mod evidence;
 mod nudge;
 mod readiness;
+mod table;
 mod verdict;
 
 pub(crate) use apply::prepare_add;
 pub use apply::{apply, start};
 pub use nudge::{answered, material_gaps, nudge};
 pub use readiness::progress;
+pub use table::{CauseState, NextRun, Row, Table};
 pub use verdict::conclude;
 
-use crate::model::{CauseStatus, IdKind, Outcome, Session, wire};
+use crate::model::{IdKind, Outcome, Session, wire};
 use crate::rules::{self, NudgeCode, RefusalCode, Requirement};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -18,6 +20,8 @@ pub struct Refusal {
     pub code: RefusalCode,
     pub item: Option<String>,
     pub args: Vec<String>,
+    pub example: Option<String>,
+    pub bare: bool,
 }
 
 impl Refusal {
@@ -26,6 +30,8 @@ impl Refusal {
             code,
             item: None,
             args: args.iter().map(|arg| arg.as_ref().to_string()).collect(),
+            example: None,
+            bare: false,
         }
     }
 
@@ -42,6 +48,19 @@ impl Refusal {
 
     pub fn at(mut self, label: &str) -> Self {
         self.item = Some(label.to_string());
+        self
+    }
+
+    pub fn or_example(mut self, example: &str) -> Self {
+        if !self.bare {
+            self.example.get_or_insert_with(|| example.to_string());
+        }
+        self
+    }
+
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self.example = None;
         self
     }
 }
@@ -68,6 +87,7 @@ pub struct Applied {
     pub events: Events,
     pub changes: Vec<Change>,
     pub rating_changes: usize,
+    pub returned: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -109,17 +129,19 @@ pub struct Progress {
     pub gaps: Vec<String>,
     pub unsupported: Vec<String>,
     pub outcome: Option<Outcome>,
+    pub run: Option<NextRun>,
     pub planned: usize,
     pub attempted: usize,
     pub checked: usize,
     pub comparison: Option<String>,
-    pub causes: Vec<(String, CauseStatus)>,
+    pub table: Table,
     pub measures: Vec<Measure>,
     pub unverified: Vec<String>,
     pub critical: Vec<String>,
     pub flagged: Vec<String>,
     pub flagged_branches: Vec<String>,
     pub ruled_out: bool,
+    pub blocked: bool,
     pub ready: bool,
     pub concluded: bool,
     pub conclude: Option<String>,
@@ -136,7 +158,13 @@ fn comparison_summary(session: &Session) -> Option<String> {
     let scores = standings
         .totals
         .iter()
-        .map(|(id, score)| format!("{id} {score}"))
+        .map(|(id, score)| {
+            if session.eligible(id) {
+                format!("{id} {score}")
+            } else {
+                rules::fill(rules::COMPARISON_EXCLUDED, &[id, &score.to_string()])
+            }
+        })
         .collect::<Vec<_>>()
         .join(rules::ID_SEPARATOR);
     let mut summary = rules::fill(rules::COMPARISON_SUMMARY, &[scores]);

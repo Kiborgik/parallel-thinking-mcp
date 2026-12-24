@@ -19,8 +19,8 @@ Your agent blames the CPU for a slowdown. Then you discover its disk trace came 
 ## Features
 
 - **Verify claims** by testing a competing prediction against an observation.
-- **Compare up to four options** on shared criteria and break ties.
-- **Debug competing causes** with checks that can rule each one out.
+- **Compare up to four options** on shared criteria, with requirements every option must meet.
+- **Debug competing causes** with a truth table. One check rules out every cause that predicted otherwise, and the reply names the next check to run.
 - **Review changes** from several perspectives and cite the evidence for each finding.
 - **Validate batches** with `preflight` before writing anything.
 - **Guard conclusions** with `require_resolved` so missing evidence keeps the session open.
@@ -30,7 +30,7 @@ Your agent runs the checks. The server tracks their dependencies. It makes no mo
 
 ## Start the server
 
-Download a [Windows, Linux or macOS binary](https://github.com/Kiborgik/parallel-thinking-mcp/releases/latest) and put it on your `PATH`, or install with Rust and Cargo.
+Download a [Windows, Linux or Intel Mac binary](https://github.com/Kiborgik/parallel-thinking-mcp/releases/latest) and put it on your `PATH`, or install with Rust and Cargo. On Apple silicon, [build from source](https://github.com/Kiborgik/parallel-thinking-mcp/blob/main/docs/usage.md#run-locally).
 
 ```sh
 cargo install --locked parallel-thinking

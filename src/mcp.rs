@@ -31,19 +31,26 @@ impl McpServer {
         Self { service }
     }
 
-    fn dispatch<T: DeserializeOwned>(
+    fn answer<T: DeserializeOwned>(
         &self,
         arguments: JsonObject,
         handle: impl FnOnce(&Service, T) -> Answer,
-    ) -> ToolResult {
-        let answer = match serde_path_to_error::deserialize(Value::Object(arguments)) {
+    ) -> Answer {
+        match serde_path_to_error::deserialize(Value::Object(arguments)) {
             Ok(input) => handle(&self.service, input),
             Err(error) => self.service.refuse(&crate::engine::Refusal::new(
                 rules::RefusalCode::BadParameters,
                 &[error.path().to_string(), error.inner().to_string()],
             )),
-        };
-        reply(answer)
+        }
+    }
+
+    fn dispatch<T: DeserializeOwned>(
+        &self,
+        arguments: JsonObject,
+        handle: impl FnOnce(&Service, T) -> Answer,
+    ) -> ToolResult {
+        reply(self.answer(arguments, handle))
     }
 }
 
@@ -88,6 +95,22 @@ fn reply(answer: Answer) -> ToolResult {
     })
 }
 
+fn structured(answer: Answer) -> ToolResult {
+    let handle = answer.session.clone().filter(|_| answer.refused.is_none());
+    let text = answer.text.clone();
+    let mut result = reply(answer)?;
+    result.structured_content = handle.map(|session| {
+        Value::Object(JsonObject::from_iter([
+            (
+                rules::STRUCTURED_SESSION.to_string(),
+                Value::String(session),
+            ),
+            (rules::STRUCTURED_TEXT.to_string(), Value::String(text)),
+        ]))
+    });
+    Ok(result)
+}
+
 fn client(parts: &Parts) -> Option<String> {
     parts
         .headers
@@ -120,7 +143,7 @@ macro_rules! tools {
                 arguments: JsonObject,
                 Extension(parts): Extension<Parts>,
             ) -> ToolResult {
-                self.dispatch(arguments, |service, input| service.start(input, client(&parts)))
+                structured(self.answer(arguments, |service, input| service.start(input, client(&parts))))
             }
             $(
                 #[tool(

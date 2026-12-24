@@ -1,12 +1,17 @@
+mod causes;
 mod record;
 mod reply;
 mod views;
 
-pub use record::{concluded, headline, record};
+pub use record::concluded;
 pub use reply::{progress_line, refusal, started, write};
 pub use views::{archived, branch, brief, compare, full, list_line, markdown, stats};
 
-use crate::model::{ChallengeState, RowFields, Session, Versus, wire};
+use std::fmt::Display;
+use std::time::Duration;
+
+use crate::engine::CauseState;
+use crate::model::{ChallengeState, NodeKind, RowFields, Session, Versus, wire};
 use crate::rules::{self, capped_by, label};
 
 use crate::rules::{RANGE, SEPARATOR};
@@ -15,6 +20,39 @@ const NONE: &str = "—";
 const INDENT: &str = "  ";
 const PIPE: &str = "|";
 const ESCAPED_PIPE: &str = "\\|";
+
+pub(crate) fn minutes(duration: Duration) -> u64 {
+    duration.as_secs().div_ceil(60)
+}
+
+fn field(label: &str, value: Option<impl Display>) -> Option<String> {
+    value.map(|value| format!("{label}: {value}"))
+}
+
+fn tag(label: &str, value: Option<impl Display>) -> Option<String> {
+    value.map(|value| format!("{label} {value}"))
+}
+
+fn rival_ids(session: &Session, excluded: bool) -> Vec<String> {
+    session
+        .nodes_of(NodeKind::Rival)
+        .filter(|node| !session.rival_promoted(node))
+        .filter(|node| session.rival_valid(node) == excluded)
+        .map(|node| node.id.clone())
+        .collect()
+}
+
+fn handle(session: &Session) -> Option<&str> {
+    (!session.id.is_empty()).then_some(session.id.as_str())
+}
+
+fn cause_text(cause: &CauseState) -> String {
+    let status = wire(&cause.status);
+    match &cause.by {
+        Some(by) => rules::fill(rules::RULED_OUT_BY, &[&status, by]),
+        None => status,
+    }
+}
 
 fn listed(label: &str, items: &[String]) -> Option<String> {
     (!items.is_empty())
@@ -65,12 +103,12 @@ fn walk_lines(session: &Session) -> Vec<String> {
         .collect()
 }
 
+const fn either(chosen: bool, yes: &'static str, no: &'static str) -> &'static str {
+    if chosen { yes } else { no }
+}
+
 fn versus_head(entry: &Versus) -> String {
-    let template = if entry.even {
-        rules::VERSUS_EVEN
-    } else {
-        rules::VERSUS_WON
-    };
+    let template = either(entry.even, rules::VERSUS_EVEN, rules::VERSUS_WON);
     rules::fill(template, &[&entry.criterion, &entry.winner, &entry.loser])
 }
 
@@ -106,11 +144,21 @@ fn challenge_lines(session: &Session, compact: bool) -> Option<String> {
         .iter()
         .filter(|challenge| !compact || challenge.state == ChallengeState::Open)
         .map(|challenge| {
+            let tag = rules::challenge_tag(challenge.code);
             if compact {
-                format!("{} {}", challenge.id, rules::capped(&challenge.targets))
-            } else {
                 format!(
-                    "{} {} {} {}",
+                    "{} {tag} {}",
+                    challenge.id,
+                    rules::capped(&challenge.targets)
+                )
+            } else {
+                let repair = if challenge.state == ChallengeState::Open {
+                    format!(" ({})", rules::nudge_rule(challenge.code).repair)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{} {} {tag} {} {}{repair}",
                     challenge.id,
                     wire(&challenge.state),
                     wire(&challenge.code),
@@ -124,6 +172,25 @@ fn challenge_lines(session: &Session, compact: bool) -> Option<String> {
     } else {
         labelled(rules::CHALLENGES_LABEL, &items)
     }
+}
+
+type LabelRow = (&'static str, fn(&Session) -> Option<&str>);
+
+const SESSION_LABELS: [LabelRow; 3] = [
+    (rules::PROJECT_LABEL, |session| session.project.as_deref()),
+    (rules::MILESTONE_LABEL, |session| {
+        session.milestone.as_deref()
+    }),
+    (rules::RUN_LABEL_SHOWN, |session| {
+        session.run_label.as_deref()
+    }),
+];
+
+fn with_labels(session: &Session, line: String) -> String {
+    SESSION_LABELS
+        .iter()
+        .filter_map(|(template, value)| value(session).map(|value| rules::fill(template, &[value])))
+        .fold(line, |line, label| format!("{line}{SEPARATOR}{label}"))
 }
 
 fn labelled(label: &str, items: &[String]) -> Option<String> {

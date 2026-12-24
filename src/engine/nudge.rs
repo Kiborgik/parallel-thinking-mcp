@@ -3,8 +3,8 @@ use std::slice;
 use super::{Change, Events, Nudge, Phase, Refusal};
 use crate::input::{Item, OpKind};
 use crate::model::{
-    AssumptionState, Basis, Challenge, ChallengeState, IdKind, LinkKind, Node, NodeKind, Rating,
-    Record, Session, Status,
+    AssumptionState, CauseStatus, Challenge, ChallengeState, IdKind, LinkKind, Node, NodeKind,
+    Rating, Record, Session, Status, measured,
 };
 use crate::rules::{self, NudgeCode, RefusalCode, Response, capped, fill};
 
@@ -151,15 +151,7 @@ fn holds(
         NudgeCode::SecondAnswer => second_answer(session, args.get(1)),
         NudgeCode::FalsifiedDependency => {
             let id = args.first()?;
-            let dependents: Vec<String> = session
-                .affected(id)
-                .into_iter()
-                .filter(|dependent| {
-                    session
-                        .node(dependent)
-                        .is_none_or(|node| node.kind != NodeKind::Hypothesis)
-                })
-                .collect();
+            let dependents = dependents(session, id);
             (is_falsified(session, id) && !dependents.is_empty())
                 .then(|| std::iter::once(id.clone()).chain(dependents).collect())
         }
@@ -188,9 +180,7 @@ fn holds(
                 return None;
             }
             let targets = session.standings().leading();
-            contradiction(session, &targets)
-                .is_none()
-                .then_some(targets)
+            (!targets.is_empty() && contradiction(session, &targets).is_none()).then_some(targets)
         }
         NudgeCode::Budget => (!session.nudges.budget_nudged
             && session.nodes.len() >= rules::node_budget(max_nodes))
@@ -208,6 +198,18 @@ fn second_answer(session: &Session, anchor: Option<&String>) -> Option<Vec<Strin
             .nodes_of(NodeKind::Rival)
             .any(|node| session.rival_valid(node)))
     .then(|| std::iter::once(next_id).chain(anchor.cloned()).collect())
+}
+
+fn dependents(session: &Session, id: &str) -> Vec<String> {
+    session
+        .affected(id)
+        .into_iter()
+        .filter(|dependent| {
+            session
+                .node(dependent)
+                .is_none_or(|node| node.kind != NodeKind::Hypothesis)
+        })
+        .collect()
 }
 
 fn is_falsified(session: &Session, id: &str) -> bool {
@@ -238,8 +240,7 @@ fn developed_alternative<'a>(session: &'a Session, target: &str) -> Option<&'a N
             && (session.grounded(node)
                 || (promoted.is_some()
                     && node.kind == NodeKind::Hypothesis
-                    && node.flagged
-                    && rules::kind_rule(session.kind).names_cause))
+                    && session.cause_status(node) == CauseStatus::RuledOut))
     })
 }
 
@@ -252,6 +253,7 @@ fn all_strong(session: &Session) -> Option<String> {
         .branches
         .iter()
         .filter(|branch| leader.as_ref().is_none_or(|id| branch.id == *id))
+        .filter(|branch| session.eligible(&branch.id))
         .find(|branch| {
             session.criteria.iter().all(|criterion| {
                 session
@@ -281,6 +283,9 @@ fn lopsided(session: &Session) -> Option<Vec<String>> {
 }
 
 fn comparison(session: &Session, chosen: String) -> Option<Vec<String>> {
+    if !session.eligible(&chosen) {
+        return None;
+    }
     let (rival, criterion) = session
         .standings()
         .challengers(&chosen, &[])
@@ -311,11 +316,10 @@ fn contradiction(session: &Session, targets: &[String]) -> Option<String> {
 }
 
 fn touches(session: &Session, id: &str, targets: &[String]) -> bool {
-    on_target(session, id, targets)
-        || session
-            .affected(id)
-            .iter()
-            .any(|dep| on_target(session, dep, targets) || targets.contains(dep))
+    session
+        .reached(id)
+        .iter()
+        .any(|branch| targets.contains(branch))
 }
 
 fn addresses_pair(
@@ -384,7 +388,7 @@ pub fn validate_answer(session: &Session, item: &Item) -> Result<(), Refusal> {
         },
         Response::Run | Response::SupportConfidence => {
             let matches_basis = response != Response::Run
-                || item.basis == Some(Basis::Ran)
+                || measured(item.basis, item.subject)
                 || item
                     .depends_on
                     .iter()
@@ -392,7 +396,7 @@ pub fn validate_answer(session: &Session, item: &Item) -> Result<(), Refusal> {
                     .any(|id| {
                         session
                             .node(&id)
-                            .is_some_and(|n| n.basis == Some(Basis::Ran) && session.grounded(n))
+                            .is_some_and(|n| n.measured() && session.grounded(n))
                     });
             match item.op {
                 OpKind::Node => {
@@ -458,19 +462,21 @@ pub fn validate_answer(session: &Session, item: &Item) -> Result<(), Refusal> {
     if valid {
         return Ok(());
     }
+    let example_args: Vec<&str> = std::iter::once(q.id.as_str())
+        .chain(targets.iter().map(String::as_str))
+        .collect();
     Err(Refusal::new(
         RefusalCode::BadItem,
         &[fill(
             rules::WRONG_ANSWER,
             &[q.id.as_str(), &capped(targets), rule.repair],
         )],
-    ))
+    )
+    .or_example(&fill(rule.example, &example_args)))
 }
 
 fn comparison_note(node: &Node, chosen: &str, rival: &str) -> bool {
-    node.kind == NodeKind::Note
-        && node.branch.as_deref() == Some(chosen)
-        && node.over.as_deref() == Some(rival)
+    node.branch.as_deref() == Some(chosen) && node.over.as_deref() == Some(rival)
 }
 
 fn comparison_answered(session: &Session, chosen: &str, rival: &str) -> bool {
@@ -611,6 +617,16 @@ fn disposition(
                         })
                         .map(|change| change.id.clone())
                 });
+            if answered_by.is_none()
+                && record.is_some_and(|record| {
+                    let rejected = session.rejected(record);
+                    dependents(session, &targets[0])
+                        .iter()
+                        .all(|id| session.confined(id, &rejected))
+                })
+            {
+                return Superseded;
+            }
             answered_by.is_some()
         }
         Response::DevelopAlternative => {
@@ -693,9 +709,7 @@ fn disposition(
         }
         Response::Reversal => {
             if let (Some(record), Some(kept)) = (record, kept) {
-                if !targets.iter().any(|id| kept.contains(id))
-                    || session.branches.iter().all(|b| kept.contains(&b.id))
-                {
+                if !targets.iter().any(|id| kept.contains(id)) || session.others(kept).is_empty() {
                     return Superseded;
                 }
                 *answered_by = contradiction(session, kept);
@@ -744,6 +758,20 @@ pub(super) fn comparison_evidence(session: &Session, chosen: &str, rival: &str) 
         .iter()
         .any(|v| v.settles(&v.criterion, chosen, rival))
         || comparison_answered(session, chosen, rival)
+}
+
+pub(super) fn unexplained_rivals(session: &Session, record: &Record) -> Vec<(String, String)> {
+    let kept = record.selected();
+    let standings = session.standings();
+    let mut pairs = Vec::new();
+    for chosen in kept.iter().filter(|id| session.eligible(id)) {
+        for (rival, edge) in standings.challengers(chosen, &kept) {
+            if edge.is_none() && !comparison_evidence(session, chosen, &rival) {
+                pairs.push((chosen.clone(), rival));
+            }
+        }
+    }
+    pairs
 }
 
 pub fn material_gaps(session: &Session, record: &Record) -> Vec<String> {

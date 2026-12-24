@@ -1,4 +1,3 @@
-use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Subcommand};
@@ -138,24 +137,11 @@ impl Archive {
     }
 }
 
-fn inspect(args: HistoryArgs) -> Result<String, String> {
+pub fn run(args: HistoryArgs) -> Result<String, String> {
     let db = Archive::local()?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(message)?
         .as_secs();
     db.execute(args.command, now)
-}
-
-pub fn run(args: HistoryArgs) -> ExitCode {
-    match inspect(args) {
-        Ok(text) => {
-            println!("{text}");
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            eprintln!("{error}");
-            ExitCode::FAILURE
-        }
-    }
 }

@@ -1,38 +1,25 @@
-use std::collections::HashSet;
-
-use super::{Measure, Progress, comparison_summary};
-use crate::model::{
-    AssumptionState, Basis, CauseStatus, Kind, Node, NodeKind, Outcome, Session, Status,
-};
+use super::{CauseState, Measure, Progress, Row, Table, comparison_summary};
+use crate::model::{CauseStatus, Node, NodeKind, Outcome, Session, Status};
 use crate::rules::{self, Requirement, capped, fill, label};
 
-fn measures<'a>(
-    session: &'a Session,
-    checks: &'a Predictions,
-) -> impl Iterator<Item = Measure> + 'a {
+fn measures<'a>(session: &'a Session, table: &'a Table) -> impl Iterator<Item = Measure> + 'a {
     rules::kind_rule(session.kind)
         .requires
         .iter()
-        .map(|requirement| measure(session, *requirement, checks))
+        .map(|requirement| measure(session, *requirement, table))
 }
 
-pub(super) fn ready(session: &Session) -> bool {
-    measures(session, &Predictions::for_session(session)).all(|m| m.missing.is_empty())
+pub(super) fn ready(session: &Session, table: &Table) -> bool {
+    measures(session, table).all(|m| m.missing.is_empty())
 }
 
 pub fn progress(session: &Session) -> Progress {
-    let checks = Predictions::for_session(session);
-    let measures: Vec<_> = measures(session, &checks).collect();
+    let table = Table::of(session);
+    let measures: Vec<_> = measures(session, &table).collect();
     let ready = measures.iter().all(|measure| measure.missing.is_empty());
-    let causes: Vec<_> = session
-        .nodes_of(NodeKind::Hypothesis)
-        .filter(|_| rules::kind_rule(session.kind).names_cause)
-        .map(|node| (node.id.clone(), checks.status(session, node)))
-        .collect();
-    let ruled_out = !causes.is_empty()
-        && causes
-            .iter()
-            .all(|(_, status)| *status == CauseStatus::RuledOut);
+    let counted = |keep: fn(&Row) -> bool| table.rows.iter().filter(|row| keep(row)).count();
+    let (planned, attempted) = (counted(|row| row.planned), counted(|row| row.attempted));
+    let checked = counted(|row| row.seen.is_some() && row.checked());
     let unverified = session.unverified(false);
     let critical = unverified
         .iter()
@@ -42,10 +29,10 @@ pub fn progress(session: &Session) -> Progress {
     Progress {
         unsupported: unsupported(session),
         measures,
-        causes,
-        planned: checks.planned,
-        attempted: checks.attempted,
-        checked: checks.checked,
+        run: table.next_run(),
+        planned,
+        attempted,
+        checked,
         outcome: session.record.as_ref().map(|record| record.outcome),
         gaps: session
             .record
@@ -57,7 +44,14 @@ pub fn progress(session: &Session) -> Progress {
         critical,
         flagged: session.flagged_nodes(),
         flagged_branches: session.flagged_branches(),
-        ruled_out,
+        ruled_out: !table.causes.is_empty() && table.causes.iter().all(CauseState::ruled_out),
+        table,
+        blocked: !session.requirements.is_empty()
+            && !session.branches.is_empty()
+            && session
+                .branches
+                .iter()
+                .all(|branch| !session.eligible(&branch.id)),
         ready,
         concluded: session.status == Status::Concluded,
         conclude: conclude_shape(session),
@@ -68,11 +62,12 @@ fn unsupported(session: &Session) -> Vec<String> {
     let required = rules::kind_rule(session.kind).requires;
     let mut missing = Vec::new();
     if required.contains(&Requirement::BranchesArgued) {
+        let disproved = session.flagged_branches();
         missing.extend(
             session
                 .branches
                 .iter()
-                .filter(|b| !session.branch_supported(&b.id))
+                .filter(|b| !session.branch_supported(&b.id) && !disproved.contains(&b.id))
                 .map(|b| b.id.clone()),
         );
     }
@@ -103,15 +98,16 @@ fn unsupported(session: &Session) -> Vec<String> {
 
 pub(super) fn needs_exclusion(session: &Session) -> bool {
     let mut rivals = session.nodes_of(NodeKind::Rival).peekable();
-    (session.kind == Kind::Verify && rivals.peek().is_none())
+    (rules::kind_rule(session.kind).needs_rival && rivals.peek().is_none())
         || rivals.any(|node| !session.rival_promoted(node) && !session.rival_valid(node))
 }
 
 fn conclude_shape(session: &Session) -> Option<String> {
-    if session.kind == Kind::Verify && session.branches.is_empty() && !needs_exclusion(session) {
+    let rule = rules::kind_rule(session.kind);
+    if rule.needs_rival && session.branches.is_empty() && !needs_exclusion(session) {
         return None;
     }
-    let template = rules::kind_rule(session.kind).conclude;
+    let template = rule.conclude;
     let criteria: Vec<String> = session
         .criteria
         .iter()
@@ -134,7 +130,7 @@ fn at_least_one(count: usize) -> (usize, usize, Vec<Vec<String>>) {
     (count, 1, gaps)
 }
 
-fn measure(session: &Session, requirement: Requirement, checks: &Predictions) -> Measure {
+fn measure(session: &Session, requirement: Requirement, table: &Table) -> Measure {
     let count_kind = |kind: NodeKind| session.nodes_of(kind).count();
     let (done, total, subjects) = match requirement {
         Requirement::Criteria => at_least_one(session.criteria.len()),
@@ -160,29 +156,27 @@ fn measure(session: &Session, requirement: Requirement, checks: &Predictions) ->
             let total = session.branches.len();
             (total - gaps.len(), total, gaps)
         }
-        Requirement::CriteriaScored => {
-            let gaps: Vec<Vec<String>> = session
-                .branches
+        Requirement::CriteriaScored => grid_gaps(
+            session,
+            session
+                .criteria
                 .iter()
-                .flat_map(|branch| {
-                    session
-                        .criteria
-                        .iter()
-                        .map(move |criterion| vec![branch.id.clone(), criterion.id.clone()])
-                })
-                .filter(|pair| session.score(&pair[1], &pair[0]).is_none())
-                .collect();
-            let total = session.branches.len() * session.criteria.len();
-            (total - gaps.len(), total, gaps)
-        }
+                .map(|criterion| criterion.id.as_str()),
+            |branch, criterion| session.score(criterion, branch).is_some(),
+        ),
+        Requirement::RequirementsAssessed => grid_gaps(
+            session,
+            session
+                .requirements
+                .iter()
+                .map(|requirement| requirement.id.as_str()),
+            |branch, requirement| session.assessment(requirement, branch).is_some(),
+        ),
         Requirement::TiesBroken => {
-            let pairs = session.tie_pairs();
-            let total = pairs.len();
-            let gaps: Vec<Vec<String>> = pairs
+            let total = session.tie_pairs().len();
+            let gaps: Vec<Vec<String>> = session
+                .open_tie_pairs()
                 .into_iter()
-                .filter(|(criterion, one, other)| {
-                    session.versus_between(criterion, one, other).is_none()
-                })
                 .map(|(criterion, one, other)| vec![criterion, one, other])
                 .collect();
             (total - gaps.len(), total, gaps)
@@ -229,7 +223,7 @@ fn measure(session: &Session, requirement: Requirement, checks: &Predictions) ->
                 .collect();
             let gaps: Vec<Vec<String>> = hypotheses
                 .iter()
-                .filter(|hypothesis| !checks.covered.contains(**hypothesis))
+                .filter(|hypothesis| !table.covers(hypothesis))
                 .map(|id| vec![(*id).to_string()])
                 .collect();
             (hypotheses.len() - gaps.len(), hypotheses.len(), gaps)
@@ -241,7 +235,11 @@ fn measure(session: &Session, requirement: Requirement, checks: &Predictions) ->
                 .map(|node| {
                     vec![
                         node.id.clone(),
-                        node.row.clone().unwrap_or_default().missing().join(", "),
+                        node.row
+                            .clone()
+                            .unwrap_or_default()
+                            .missing()
+                            .join(rules::ID_SEPARATOR),
                     ]
                 })
                 .filter(|pair| !pair[1].is_empty())
@@ -258,60 +256,38 @@ fn measure(session: &Session, requirement: Requirement, checks: &Predictions) ->
     }
 }
 
-#[derive(Default)]
-struct Predictions {
-    covered: HashSet<String>,
-    observed: HashSet<String>,
-    planned: usize,
-    attempted: usize,
-    checked: usize,
+fn grid_gaps<'a>(
+    session: &'a Session,
+    columns: impl Iterator<Item = &'a str> + Clone,
+    done: impl Fn(&str, &str) -> bool,
+) -> (usize, usize, Vec<Vec<String>>) {
+    let cells: Vec<Vec<String>> = session
+        .branches
+        .iter()
+        .flat_map(|branch| {
+            columns
+                .clone()
+                .map(move |column| vec![branch.id.clone(), column.to_string()])
+        })
+        .collect();
+    let total = cells.len();
+    let gaps: Vec<Vec<String>> = cells
+        .into_iter()
+        .filter(|pair| !done(&pair[0], &pair[1]))
+        .collect();
+    (total - gaps.len(), total, gaps)
 }
 
-impl Predictions {
-    fn for_session(session: &Session) -> Self {
-        let mut checks = Self::default();
-        if !rules::kind_rule(session.kind).names_cause {
-            return checks;
-        }
-        let hypotheses: HashSet<&str> = session
-            .nodes_of(NodeKind::Hypothesis)
-            .map(|node| node.id.as_str())
-            .collect();
-        for node in session.nodes_of(NodeKind::Assumption) {
-            let planned = node.check.is_some();
-            let attempted = !node.refs.is_empty();
-            if !planned && !attempted {
-                continue;
-            }
-            let mut targets = session.downstream(&node.id);
-            targets.retain(|id| hypotheses.contains(id.as_str()));
-            if targets.is_empty() {
-                continue;
-            }
-            checks.planned += usize::from(planned);
-            checks.attempted += usize::from(attempted);
-            let state = session.check_state(node);
-            checks.checked += usize::from(matches!(
-                state,
-                Some(AssumptionState::Verified | AssumptionState::Falsified)
-            ));
-            if state == Some(AssumptionState::Verified) && node.basis == Some(Basis::Ran) {
-                checks.observed.extend(targets.iter().cloned());
-            }
-            checks.covered.extend(targets);
-        }
-        checks
-    }
-
-    fn status(&self, session: &Session, node: &Node) -> CauseStatus {
-        if node.flagged {
+impl Session {
+    pub(super) fn judged(&self, node: &Node, refuted: bool, proven: bool) -> CauseStatus {
+        if refuted {
             return CauseStatus::RuledOut;
         }
-        let named = session
+        let named = self
             .record
             .as_ref()
             .filter(|record| record.causes.contains(&node.id));
-        if self.observed.contains(&node.id) && session.grounded(node) {
+        if proven {
             if named.is_some_and(|record| record.outcome == Outcome::Resolved) {
                 CauseStatus::Confirmed
             } else {
@@ -323,10 +299,10 @@ impl Predictions {
             CauseStatus::Standing
         }
     }
-}
 
-impl Session {
     pub fn cause_status(&self, node: &Node) -> CauseStatus {
-        Predictions::for_session(self).status(self, node)
+        Table::of(self)
+            .cause(&node.id)
+            .map_or(CauseStatus::Standing, |cause| cause.status)
     }
 }

@@ -60,7 +60,7 @@ impl Retention {
         };
         if snapshot.id.is_empty() {
             let Ok(id) = new_id() else { return false };
-            snapshot.id = format!("h{id}");
+            snapshot.id = format!("{}{id}", rules::HISTORY_ID_PREFIX);
         }
         if db.save(snapshot).is_err() {
             return false;

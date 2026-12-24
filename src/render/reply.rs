@@ -1,4 +1,4 @@
-use super::{RANGE, SEPARATOR};
+use super::{RANGE, SEPARATOR, cause_text, either};
 use crate::engine::{Applied, Nudge, Progress, Refusal};
 use crate::model::{Session, wire};
 use crate::rules::{self, capped, capped_by, fill};
@@ -22,11 +22,8 @@ fn status_line(progress: &Progress, comparison: Option<&str>) -> String {
         })
         .collect();
     if !progress.unverified.is_empty() {
-        let template = if progress.critical.is_empty() {
-            rules::UNVERIFIED
-        } else {
-            rules::UNVERIFIED_CRITICAL
-        };
+        let settled = progress.critical.is_empty();
+        let template = either(settled, rules::UNVERIFIED, rules::UNVERIFIED_CRITICAL);
         parts.push(fill(
             template,
             &[
@@ -35,14 +32,13 @@ fn status_line(progress: &Progress, comparison: Option<&str>) -> String {
             ],
         ));
     }
-    if !progress.flagged.is_empty() {
-        parts.push(format!(
-            "{}: {}",
-            rules::label::FLAGGED,
-            capped(&progress.flagged)
-        ));
+    let causes = &progress.table.causes;
+    let mut flagged = progress.flagged.clone();
+    flagged.retain(|id| progress.table.cause(id).is_none());
+    if !flagged.is_empty() {
+        parts.push(format!("{}: {}", rules::label::FLAGGED, capped(&flagged)));
     }
-    if !progress.causes.is_empty() {
+    if !causes.is_empty() {
         parts.push(fill(
             rules::TEST_COUNTS,
             &[
@@ -51,12 +47,7 @@ fn status_line(progress: &Progress, comparison: Option<&str>) -> String {
                 progress.checked.to_string(),
             ],
         ));
-        let statuses: Vec<_> = progress
-            .causes
-            .iter()
-            .map(|(id, status)| format!("{id} {}", wire(status)))
-            .collect();
-        parts.push(capped(&statuses));
+        parts.extend(cause_line(progress));
     }
     parts.extend(comparison.map(str::to_string));
     parts.push(next_step(progress));
@@ -64,11 +55,28 @@ fn status_line(progress: &Progress, comparison: Option<&str>) -> String {
     parts.join(SEPARATOR)
 }
 
+fn cause_line(progress: &Progress) -> Option<String> {
+    let statuses: Vec<_> = progress
+        .table
+        .in_play_first()
+        .into_iter()
+        .map(|cause| format!("{} {}", cause.id, cause_text(cause)))
+        .collect();
+    (!statuses.is_empty()).then(|| capped(&statuses))
+}
+
 fn next_step(progress: &Progress) -> String {
     if progress.concluded {
         rules::CONCLUDED.to_string()
     } else if progress.ready && progress.ruled_out {
         rules::RULED_OUT.to_string()
+    } else if progress.ready
+        && let Some(run) = &progress.run
+    {
+        let named = [&run.checks, &run.causes, &run.against];
+        fill(rules::run_text(run.step), &named.map(|ids| capped(ids)))
+    } else if progress.ready && progress.blocked {
+        rules::NO_ELIGIBLE.to_string()
     } else if progress.ready && !progress.unsupported.is_empty() {
         fill(rules::GAP_SUPPORT, &[capped(&progress.unsupported)])
     } else if progress.ready {
@@ -96,9 +104,15 @@ fn next_step(progress: &Progress) -> String {
 
 fn footer(mut lines: Vec<String>, status: String, nudge: Option<&Nudge>) -> String {
     lines.push(status);
-    lines.extend(
-        nudge.map(|nudge| format!("{}{} {}", rules::QUESTION_MARK, nudge.id, nudge.question)),
-    );
+    lines.extend(nudge.map(|nudge| {
+        format!(
+            "{}{} {}: {}",
+            rules::QUESTION_MARK,
+            nudge.id,
+            rules::challenge_tag(nudge.code),
+            nudge.question
+        )
+    }));
     lines.retain(|line| !line.is_empty());
     lines.join("\n")
 }
@@ -153,25 +167,33 @@ pub fn write(changes: &Applied, progress: &Progress, nudge: Option<&Nudge>) -> S
     if full.len() <= rules::WRITE_REPLY_BUDGET {
         return full;
     }
-    let next = progress
-        .comparison
-        .iter()
-        .cloned()
-        .chain([next_step(progress)])
-        .collect::<Vec<_>>()
-        .join(SEPARATOR);
+    let essential = |causes: Option<String>| {
+        let settled = progress.comparison.iter().cloned().chain(causes);
+        settled
+            .chain([next_step(progress)])
+            .collect::<Vec<_>>()
+            .join(SEPARATOR)
+    };
+    let next = essential(cause_line(progress));
     if !changes.notes.is_empty() {
-        let with_note = footer(
-            vec![head.clone(), first_note(&changes.notes)],
-            next.clone(),
-            nudge,
-        );
-        if with_note.len() <= rules::WRITE_REPLY_BUDGET {
-            return with_note;
+        let noted = |next: String| {
+            let head = vec![head.clone(), first_note(&changes.notes)];
+            Some(footer(head, next, nudge)).filter(|text| text.len() <= rules::WRITE_REPLY_BUDGET)
+        };
+        if let Some(text) = noted(next.clone()).or_else(|| noted(essential(None))) {
+            return text;
         }
     }
-    let terse = footer(vec![head.clone()], next, nudge);
-    if terse.len() <= rules::WRITE_REPLY_BUDGET || !progress.ready || progress.ruled_out {
+    let judged = footer(vec![head.clone()], next, nudge);
+    if judged.len() <= rules::WRITE_REPLY_BUDGET {
+        return judged;
+    }
+    let terse = footer(vec![head.clone()], essential(None), nudge);
+    if terse.len() <= rules::WRITE_REPLY_BUDGET
+        || !progress.ready
+        || progress.ruled_out
+        || progress.run.is_some()
+    {
         return terse;
     }
     let mut steps: Vec<_> = progress.comparison.iter().cloned().collect();
@@ -253,7 +275,10 @@ fn runs<'a>(ids: impl IntoIterator<Item = &'a String>) -> Vec<String> {
 
 pub fn started(session: &Session, created: &[String], progress: &Progress) -> String {
     [
-        fill(rules::STARTED, &[session.id.clone(), wire(&session.kind)]),
+        super::with_labels(
+            session,
+            fill(rules::STARTED, &[session.id.clone(), wire(&session.kind)]),
+        ),
         rules::kind_rule(session.kind).playbook.to_string(),
         write(
             &Applied {
@@ -273,8 +298,13 @@ pub fn refusal(refusal: &Refusal) -> String {
         .as_ref()
         .map(|item| fill(rules::ITEM_PREFIX, &[item]))
         .unwrap_or_default();
+    let example = refusal
+        .example
+        .as_ref()
+        .map(|example| fill(rules::EXAMPLE, &[example]))
+        .unwrap_or_default();
     format!(
-        "{prefix}{}",
+        "{prefix}{}{example}",
         fill(rules::refusal_template(refusal.code), &refusal.args)
     )
 }

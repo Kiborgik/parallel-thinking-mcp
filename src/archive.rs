@@ -103,7 +103,9 @@ fn timestamp(value: u64) -> Result<i64, String> {
 }
 
 fn history_id(value: &str) -> bool {
-    value.strip_prefix('h').is_some_and(rules::is_session_id)
+    value
+        .strip_prefix(rules::HISTORY_ID_PREFIX)
+        .is_some_and(rules::is_session_id)
 }
 
 impl HistoryFilter {

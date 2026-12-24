@@ -1,6 +1,6 @@
 use parallel_thinking::input::View;
 use parallel_thinking::model::{
-    AssumptionState, Basis, CauseStatus, Kind, LinkKind, Outcome, wire,
+    AssumptionState, Basis, CauseStatus, Fit, Kind, LinkKind, Outcome, Subject, wire,
 };
 use parallel_thinking::rules;
 use parallel_thinking::service::{Answer, Limits, Service};
@@ -29,8 +29,17 @@ fn add(service: &Service, id: &str, items: Value) -> Answer {
     service.add(id, serde_json::from_value(items).expect("fixture parses"))
 }
 
+fn add_node(service: &Service, id: &str, kind: &str, text: &str) -> Answer {
+    let node = json!([{"op": "node", "kind": kind, "text": text}]);
+    add(service, id, node)
+}
+
 fn view(service: &Service, id: &str, view: View) -> String {
     service.show(Some(id), view, None).text
+}
+
+fn says(answer: &Answer, template: &str, args: &[&str]) -> bool {
+    answer.text.contains(&rules::fill(template, args))
 }
 
 fn assert_within_budget(answer: &Answer) {
@@ -99,11 +108,7 @@ fn a_worst_case_write_reply_stays_within_the_byte_budget() {
 fn compare_names_the_open_assumptions_and_what_they_say() {
     let service = Service::new(Limits::default());
     let id = three_branch_decision(&service);
-    add(
-        &service,
-        &id,
-        json!([{"op": "node", "kind": "assumption", "text": OPEN_TEXT}]),
-    );
+    add_node(&service, &id, "assumption", OPEN_TEXT);
     let compare = service.compare(&id).text;
     assert!(compare.contains("n1") && compare.contains(OPEN_TEXT));
 }
@@ -134,16 +139,8 @@ fn a_count_of_zero_critical_assumptions_is_left_out() {
         &id,
         json!([{"op": "node", "kind": "assumption", "text": "x"}]),
     );
-    assert!(
-        answer
-            .text
-            .contains(&rules::fill(rules::UNVERIFIED, &["1"]))
-    );
-    assert!(
-        !answer
-            .text
-            .contains(&rules::fill(rules::UNVERIFIED_CRITICAL, &["1", "0"]))
-    );
+    assert!(says(&answer, rules::UNVERIFIED, &["1"]));
+    assert!(!says(&answer, rules::UNVERIFIED_CRITICAL, &["1", "0"]));
 }
 
 #[test]
@@ -162,8 +159,8 @@ fn the_grid_counts_referenced_nodes_per_branch() {
         &service,
         &id,
         json!([
-            {"op": "node", "branch": "A", "kind": "evidence", "text": "measured", "refs": ["bench"], "basis": "ran"},
-            {"op": "node", "branch": "A", "kind": "evidence", "text": "worked out", "refs": ["n1"], "basis": "derived"},
+            {"op": "node", "branch": "A", "kind": "evidence", "text": "measured", "refs": ["bench"], "basis": "ran", "subject": "proposal"},
+            {"op": "node", "branch": "A", "kind": "evidence", "text": "worked out", "depends_on": ["A1"], "basis": "derived"},
             {"op": "node", "branch": "B", "kind": "evidence", "text": "looked", "refs": ["a.rs:3"], "basis": "read"}
         ]),
     );
@@ -191,12 +188,7 @@ fn the_record_names_the_claims_nothing_ran() {
 fn concluded_verify(service: &Service, items: Value) -> String {
     let id = start(service, json!({"problem": "p", "kind": "verify"}));
     add(service, &id, items);
-    service
-        .conclude(
-            &id,
-            serde_json::from_value(json!({"session": id, "summary": "s"})).expect("fixture parses"),
-        )
-        .text
+    close(service, &id, json!({}))
 }
 
 fn record_line<'a>(record: &'a str, label: &str) -> Option<&'a str> {
@@ -225,9 +217,10 @@ fn the_record_lists_the_rivals_ruled_out() {
             "claim_type":"fact", "prediction":OLD_TEXT, "observation":CONTINUATION}]),
     );
     let line = record_line(&record, rules::label::RIVALS).expect("rivals line");
-    assert!(line.contains("n1") && line.contains(MARKER));
-    for proof in [OLD_TEXT, CONTINUATION, "log:1"] {
-        assert!(line.contains(proof));
+    assert!(line.contains("n1"));
+    let detail = record.lines().find(|line| line.contains(MARKER)).unwrap();
+    for proof in ["n1", OLD_TEXT, CONTINUATION, "log:1"] {
+        assert!(detail.contains(proof));
     }
 }
 
@@ -269,7 +262,12 @@ fn close(service: &Service, id: &str, mut input: Value) -> String {
     input["summary"] = json!(RECORD_TEXT);
     let answer = service.conclude(id, serde_json::from_value(input).unwrap());
     assert_eq!(answer.refused, None);
-    answer.text
+    view(service, id, View::Full)
+}
+
+fn close_open(service: &Service, id: &str) -> String {
+    let input = json!({"inconclusive":true,"check_items":[OPEN_TEXT]});
+    close(service, id, input)
 }
 
 #[test]
@@ -282,11 +280,7 @@ fn outcome_matches_remaining_evidence() {
                 {"label":"first","hypothesis":"a"},{"label":"second","hypothesis":"b"}
             ]}),
         );
-        let record = close(
-            &service,
-            &id,
-            json!({"inconclusive":true,"check_items":[OPEN_TEXT]}),
-        );
+        let record = close_open(&service, &id);
         let gaps = record_line(&record, rules::GAPS).expect("gaps");
         for rendered in [
             &record,
@@ -368,6 +362,16 @@ fn the_markdown_grid_ends_before_the_next_line() {
         .rposition(|line| line.starts_with('|'))
         .expect("the grid is drawn");
     assert_eq!(lines.get(last + 1).copied(), Some(""));
+}
+
+#[test]
+fn an_export_draws_the_grid_section_only_with_a_grid() {
+    let service = Service::new(Limits::default());
+    let heading = format!("## {}", rules::label::GRID);
+    let findings = start(&service, json!({"problem": "p", "kind": "findings"}));
+    assert!(!view(&service, &findings, View::Markdown).contains(&heading));
+    let decision = three_branch_decision(&service);
+    assert!(view(&service, &decision, View::Markdown).contains(&heading));
 }
 
 #[test]
@@ -455,9 +459,8 @@ fn finding_fields_and_provenance_appear_once_per_detailed_view() {
     );
     assert_eq!(reply.refused, None);
     let input = serde_json::from_value(json!({"session":id,"summary":"done"})).unwrap();
-    let result = service.conclude(&id, input);
+    assert_eq!(service.conclude(&id, input).refused, None);
     for text in [
-        result.text,
         view(&service, &id, View::Full),
         view(&service, &id, View::Markdown),
     ] {
@@ -496,9 +499,16 @@ fn records_carry_rows_walks_and_hypotheses() {
         let id = start(&service, opening);
         assert_eq!(add(&service, &id, items).refused, None);
         input["session"] = json!(id);
+        let causes = input["causes"].is_array();
         let verdict = service.conclude(&id, serde_json::from_value(input).expect("verdict parses"));
         assert_eq!(verdict.refused, None);
-        assert!(verdict.text.contains(RECORD_TEXT));
+        assert!(record_line(&verdict.text, rules::OUTCOME_LABEL).is_some());
+        assert!(record_line(&verdict.text, rules::GAPS).is_some());
+        assert_eq!(
+            record_line(&verdict.text, rules::label::CAUSE).is_some(),
+            causes
+        );
+        assert!(view(&service, &id, View::Full).contains(RECORD_TEXT));
     }
 }
 
@@ -570,11 +580,7 @@ fn multi_line_text_stays_on_its_node_line() {
     let service = Service::new(Limits::default());
     let id = three_branch_decision(&service);
     let text = format!("first line\n{CONTINUATION}");
-    add(
-        &service,
-        &id,
-        json!([{"op": "node", "kind": "note", "text": text}]),
-    );
+    add_node(&service, &id, "note", &text);
     let full = view(&service, &id, View::Full);
     assert!(
         full.lines()
@@ -654,6 +660,7 @@ fn the_branch_view_shows_links_touching_the_branch() {
 const BRANCH_IDS: [&str; 4] = ["A", "B", "C", "D"];
 const CROWDED_CRITERIA: usize = 8;
 const CROWDED_LENSES: usize = 4;
+const CROWDED_REQUIREMENTS: usize = 2;
 
 fn names(count: usize, text: &str) -> Vec<String> {
     (0..count).map(|index| format!("{index}{text}")).collect()
@@ -668,14 +675,15 @@ fn crowded_decision(service: &Service, text: &str) -> String {
         service,
         json!({
             "problem": text, "kind": "decision", "alternatives": alternatives,
-            "criteria": names(CROWDED_CRITERIA, text), "lenses": names(CROWDED_LENSES, text)
+            "criteria": names(CROWDED_CRITERIA, text), "lenses": names(CROWDED_LENSES, text),
+            "requirements": names(CROWDED_REQUIREMENTS, text)
         }),
     );
     let mut items: Vec<Value> = BRANCH_IDS
         .iter()
         .flat_map(|branch| {
             [
-                json!({"op": "node", "branch": branch, "kind": "evidence", "text": text, "refs": [text], "basis": "ran"}),
+                json!({"op": "node", "branch": branch, "kind": "evidence", "text": text, "refs": [text], "basis": "ran", "subject": "proposal"}),
                 json!({"op": "confidence", "branch": branch, "confidence": 0.55}),
             ]
         })
@@ -694,6 +702,11 @@ fn crowded_decision(service: &Service, text: &str) -> String {
             json!({"op": "score", "criterion": format!("c{criterion}"), "branch": branch, "rating": "strong", "reason": text})
         })
     }));
+    items.extend((1..=CROWDED_REQUIREMENTS).flat_map(|requirement| {
+        BRANCH_IDS.map(|branch| {
+            json!({"op": "assess", "requirement": format!("r{requirement}"), "branch": branch, "fit": "met", "reason": text, "refs": [text], "basis": "read"})
+        })
+    }));
     assert_eq!(add(service, &id, Value::Array(items)).refused, None);
     id
 }
@@ -703,8 +716,8 @@ fn compare_stays_within_its_budget() {
     let service = Service::new(Limits::default());
     let id = crowded_decision(&service, &"x".repeat(40));
     let size = service.compare(&id).text.len();
-    let budget =
-        rules::COMPARE_BUDGET_BASE + rules::COMPARE_BUDGET_PER_CRITERION * CROWDED_CRITERIA;
+    let budget = rules::COMPARE_BUDGET_BASE
+        + rules::COMPARE_BUDGET_PER_CRITERION * (CROWDED_CRITERIA + CROWDED_REQUIREMENTS);
     assert!(size <= budget, "{size} > {budget}");
 }
 
@@ -738,7 +751,7 @@ fn the_brief_view_stays_within_its_budget() {
     let size = view(&service, &id, View::Brief).len();
     let budget = rules::BRIEF_BUDGET_BASE
         + rules::BRIEF_BUDGET_PER_BRANCH * BRANCH_IDS.len()
-        + rules::BRIEF_BUDGET_PER_NAME * (CROWDED_CRITERIA + CROWDED_LENSES);
+        + rules::BRIEF_BUDGET_PER_NAME * (CROWDED_CRITERIA + CROWDED_LENSES + CROWDED_REQUIREMENTS);
     assert!(size <= budget, "{size} > {budget}");
 }
 
@@ -758,11 +771,7 @@ fn promoted_rival_and_targeted_explanation_retain_evidence() {
         ]),
     );
     assert_eq!(result.refused, None);
-    let record = close(
-        &service,
-        &id,
-        json!({"inconclusive":true,"check_items":[OPEN_TEXT]}),
-    );
+    let record = close_open(&service, &id);
     for rendered in [
         &record,
         &view(&service, &id, View::Brief),
@@ -773,7 +782,9 @@ fn promoted_rival_and_targeted_explanation_retain_evidence() {
         }
     }
     let promoted = record.lines().find(|line| line.contains(OLD_TEXT)).unwrap();
-    assert!(promoted.contains("n1") && promoted.contains("B") && promoted.contains(REASON));
+    assert!(promoted.contains("n1") && promoted.contains(REASON));
+    let developed = record_line(&record, rules::DEVELOPED_RIVALS).unwrap();
+    assert!(developed.contains("n1") && developed.contains("B"));
     let branch = service.show(Some(&id), View::Branch, Some("A")).text;
     let explanation = branch
         .lines()
@@ -804,11 +815,7 @@ fn concluded_brief_groups_open_pairs_and_keeps_record_detail() {
         }
     }
     assert_eq!(add(&service, &id, Value::Array(items)).refused, None);
-    let record = close(
-        &service,
-        &id,
-        json!({"inconclusive":true,"check_items":[OPEN_TEXT]}),
-    );
+    let record = close_open(&service, &id);
     let brief = view(&service, &id, View::Brief);
     let budget = rules::BRIEF_BUDGET_BASE
         + BRANCH_IDS.len() * rules::BRIEF_BUDGET_PER_BRANCH
@@ -997,11 +1004,7 @@ fn rescoring_reopens_only_affected_pairs() {
         let pair = ["A", other].join(rules::ID_SEPARATOR);
         assert!(grid.contains(&rules::fill(rules::TIE_ENTRY, &["c1", pair.as_str()])));
     }
-    let record = close(
-        &service,
-        &id,
-        json!({"inconclusive":true,"check_items":[OPEN_TEXT]}),
-    );
+    let record = close_open(&service, &id);
     assert!(!record.contains(OLD_TEXT));
     assert!(record.contains(CONTINUATION));
 }
@@ -1081,7 +1084,8 @@ fn a_debug_record_names_its_cause_and_what_contradicts_it() {
     let verdict =
         serde_json::from_value(json!({"session": id, "summary": "s", "causes": ["race"]}))
             .expect("verdict parses");
-    let record = service.conclude(&id, verdict).text;
+    service.conclude(&id, verdict);
+    let record = view(&service, &id, View::Full);
     let cause = record_line(&record, rules::label::CAUSE).expect("cause line");
     assert!(cause.contains("n1") && cause.contains(RECORD_TEXT));
     let contradicted = rules::fill(rules::CONTRADICTED_BY, &["n3"]);
@@ -1158,4 +1162,446 @@ fn a_ready_reply_names_the_critical_assumption_still_open() {
         &["n1", rules::kind_rule(Kind::Verify).conclude],
     );
     assert!(answer.text.contains(&next));
+}
+
+#[test]
+fn a_debug_reply_asks_for_the_open_checks_before_it_offers_a_conclusion() {
+    let service = Service::new(Limits::default());
+    let id = start(
+        &service,
+        json!({"problem": "p", "kind": "debug", "alternatives": [
+            {"label": "disk", "hypothesis": "busy"}, {"label": "clock", "hypothesis": "drifts"}
+        ]}),
+    );
+    let offer = rules::kind_rule(Kind::Debug).conclude;
+    let planned = add(
+        &service,
+        &id,
+        json!([
+            {"op": "node", "kind": "assumption", "text": "disk is slow", "critical": true, "check": "time it", "supports": ["A1"]},
+            {"op": "node", "kind": "assumption", "text": "clock is off", "critical": true, "check": "read it", "supports": ["B1"]}
+        ]),
+    );
+    assert_within_budget(&planned);
+    let run = rules::run_text(rules::RunStep::Test);
+    assert!(says(&planned, run, &["n1, n2", "A1, B1"]));
+    assert!(!says(&planned, offer, &[]));
+    let settled = add(
+        &service,
+        &id,
+        json!([
+            {"op": "check", "node": "n1", "result": "verified", "ref": "run:1", "basis": "ran"},
+            {"op": "check", "node": "n2", "result": "falsified", "ref": "run:2", "basis": "ran"}
+        ]),
+    );
+    assert!(says(&settled, offer, &[]));
+    let status = wire(&CauseStatus::RuledOut);
+    assert!(says(&settled, rules::RULED_OUT_BY, &[&status, "n2"]));
+}
+
+#[test]
+fn a_long_list_of_causes_shows_the_ones_still_in_play_first() {
+    let service = Service::new(Limits::default());
+    let id = start(&service, json!({"problem": "p", "kind": "debug"}));
+    let count = rules::LIST_CAP + 2;
+    let causes = (1..=count)
+        .map(|n| json!({"op": "node", "kind": "hypothesis", "text": format!("cause {n}")}))
+        .collect();
+    add(&service, &id, Value::Array(causes));
+    let last = format!("n{count}");
+    let others: Vec<String> = (1..count).map(|n| format!("n{n}")).collect();
+    let settled = add(
+        &service,
+        &id,
+        json!([
+            {"op": "node", "key": "only", "kind": "assumption", "text": "the last one shows it",
+                "check": "run it", "supports": [last], "contradicts": others},
+            {"op": "check", "node": "only", "result": "verified", "ref": "run:1", "basis": "ran"}
+        ]),
+    );
+    assert_within_budget(&settled);
+    let status = wire(&CauseStatus::Supported);
+    assert!(settled.text.contains(&format!("{last} {status}")));
+    let table = service.compare(&id).text;
+    let header = table.lines().find(|line| line.starts_with('|')).unwrap();
+    assert!(header.contains(&format!(" {last} ")));
+}
+
+fn scored_pair(service: &Service, ratings: [&str; 4], extra: Value) -> (String, Answer) {
+    let id = start(
+        service,
+        json!({"problem":"pick a store","kind":"decision","criteria":["fixes","cost"],
+            "alternatives":[{"label":"ledger","hypothesis":"replays"},{"label":"totals","hypothesis":"simpler"}]}),
+    );
+    let mut items: Vec<Value> = ["A", "B"]
+        .iter()
+        .map(|branch| json!({"op":"node","branch":branch,"kind":"evidence","text":"profiled","refs":["profile.csv"],"basis":"read"}))
+        .collect();
+    let cells = [("c1", "A"), ("c1", "B"), ("c2", "A"), ("c2", "B")];
+    for ((criterion, branch), rating) in cells.into_iter().zip(ratings) {
+        items.push(json!({"op":"score","criterion":criterion,"branch":branch,"rating":rating,"reason":REASON}));
+    }
+    items.extend(extra.as_array().cloned().unwrap_or_default());
+    let answer = add(service, &id, Value::Array(items));
+    (id, answer)
+}
+
+#[test]
+fn a_ready_reply_names_the_comparison_a_close_will_need() {
+    let service = Service::new(Limits::default());
+    let ratings = ["strong", "mixed", "mixed", "weak"];
+    let (id, answer) = scored_pair(&service, ratings, json!([]));
+    assert_within_budget(&answer);
+    assert!(answer.nudge.is_some());
+    let asked = rules::fill(rules::MISSING_EDGE, &["A", "B"]);
+    assert!(answer.text.contains(&asked));
+    let shape = rules::fill(rules::kind_rule(Kind::Decision).conclude, &["c1, c2"]);
+    assert!(answer.text.contains(&shape));
+    let settled = json!([{"op":"node","branch":"A","over":"B","kind":"note","text":MARKER,"refs":["plan"],"basis":"read"}]);
+    assert!(!add(&service, &id, settled).text.contains(&asked));
+}
+
+#[test]
+fn a_ready_reply_keeps_the_close_shape_for_three_options_and_criteria() {
+    let service = Service::new(Limits::default());
+    let id = three_branch_decision(&service);
+    let mut items: Vec<Value> = ["A", "B", "C"]
+        .iter()
+        .map(|branch| json!({"op":"node","branch":branch,"kind":"evidence","text":"e","refs":["r"],"basis":"ran","subject":"proposal"}))
+        .collect();
+    let ratings = [
+        ("c1", ["strong", "mixed", "weak"]),
+        ("c2", ["strong", "mixed", "weak"]),
+        ("c3", ["mixed", "weak", "weak"]),
+    ];
+    for (criterion, row) in ratings {
+        for (branch, rating) in ["A", "B", "C"].into_iter().zip(row) {
+            items.push(json!({"op":"score","criterion":criterion,"branch":branch,"rating":rating,"reason":"r"}));
+        }
+    }
+    let answer = add(&service, &id, Value::Array(items));
+    assert_within_budget(&answer);
+    assert_eq!(answer.nudge, Some(rules::NudgeCode::NoCounterEvidence));
+    let shape = rules::fill(rules::kind_rule(Kind::Decision).conclude, &["c1, c2, c3"]);
+    for wanted in [rules::fill(rules::MISSING_EDGE, &["A", "B"]), shape] {
+        assert!(answer.text.contains(&wanted), "{wanted}");
+    }
+}
+
+#[test]
+fn a_close_reply_is_short_and_the_full_view_keeps_the_record() {
+    let service = Service::new(Limits::default());
+    let open = json!([{"op":"node","kind":"assumption","text":OPEN_TEXT,"check":"time it"}]);
+    let (id, _) = scored_pair(&service, ["strong", "mixed", "mixed", "strong"], open);
+    let mut input = picked_a();
+    input["session"] = json!(id);
+    input["summary"] = json!(RECORD_TEXT);
+    let reply = service.conclude(&id, serde_json::from_value(input).unwrap());
+    assert_eq!(reply.refused, None);
+    for label in [
+        rules::OUTCOME_LABEL,
+        rules::label::VERDICT,
+        rules::label::CHECK_ITEMS,
+    ] {
+        assert!(record_line(&reply.text, label).is_some(), "{label}");
+    }
+    let full = view(&service, &id, View::Full);
+    for text in [RECORD_TEXT, REASON, CONTINUATION] {
+        assert!(!reply.text.contains(text) && full.contains(text));
+    }
+}
+
+#[test]
+fn compare_in_debug_shows_statements_by_causes() {
+    let service = Service::new(Limits::default());
+    let id = start(
+        &service,
+        json!({"problem":"p","kind":"debug","alternatives":[
+            {"label":"disk","hypothesis":"busy"},{"label":"clock","hypothesis":"drifts"}
+        ]}),
+    );
+    let mut items = vec![
+        json!({"op":"hypothesis","text":"outside every branch"}),
+        json!({"op":"evidence","text":"seen","refs":["log"],"basis":"read","supports":["A1"],"contradicts":["B1"]}),
+    ];
+    items.extend((0..12).map(|index| {
+        json!({"op":"assumption","text":format!("statement {index} with a long tail"),
+            "check":"run","supports":["n1"],"contradicts":["A1"]})
+    }));
+    add(&service, &id, Value::Array(items));
+    let table = service.compare(&id).text;
+    let cells = |id: &str| -> Vec<&str> {
+        let line = table
+            .lines()
+            .find(|line| line.starts_with(&format!("| {id} ")));
+        let cells = line.expect("row is shown").split('|').map(str::trim);
+        cells.skip(2).take(4).collect()
+    };
+    let (yes, no) = (rules::label::YES, rules::label::NO);
+    let (unknown, unseen) = (rules::label::UNKNOWN, rules::label::UNSEEN);
+    assert_eq!(cells("n2"), [yes, no, unknown, yes]);
+    assert_eq!(cells("n3"), [no, unknown, yes, unseen]);
+    let rows = table.lines().filter(|line| line.starts_with('|')).count();
+    assert_eq!(rows, rules::LIST_CAP + 3);
+    for repeated in [rules::label::LINKS, rules::label::OPEN] {
+        assert_eq!(record_line(&table, repeated), None);
+    }
+    assert!(table.len() <= rules::COMPARE_BUDGET_BASE);
+}
+
+fn four_suspects(service: &Service, extra: Value) -> String {
+    let suspects = BRANCH_IDS.map(|id| json!({"label": format!("suspect {id}"), "hypothesis": id}));
+    let mut opening = json!({"problem": "p", "kind": "debug", "alternatives": suspects});
+    for (name, value) in extra.as_object().expect("fixture is an object") {
+        opening[name] = value.clone();
+    }
+    start(service, opening)
+}
+
+#[test]
+fn a_crowded_debug_reply_names_what_removed_each_cause() {
+    let service = Service::new(Limits::default());
+    let id = four_suspects(&service, json!({}));
+    let mut items: Vec<Value> = (0..8)
+        .map(|_| {
+            json!({"op":"assumption","text":"splits","check":"run","critical":true,
+                "supports":["A1","B1"],"contradicts":["C1","D1"]})
+        })
+        .collect();
+    items.push(json!({"op":"check","node":"n1","result":"verified","ref":"log","basis":"ran"}));
+    let answer = add(&service, &id, Value::Array(items));
+    assert_eq!(answer.refused, None);
+    assert_within_budget(&answer);
+    let status = wire(&CauseStatus::RuledOut);
+    for cause in ["C1", "D1"] {
+        let removed = rules::fill(rules::RULED_OUT_BY, &[&status, "n1"]);
+        assert!(answer.text.contains(&format!("{cause} {removed}")));
+    }
+}
+
+#[test]
+fn one_run_that_leaves_one_cause_is_enough_to_resolve() {
+    let service = Service::new(Limits::default());
+    let id = four_suspects(&service, json!({}));
+    let seen =
+        json!({"op":"check","node":"hooks","result":"verified","ref":"timing","basis":"ran"});
+    let first = add(
+        &service,
+        &id,
+        json!([
+            {"op":"assumption","key":"hooks","text":"a bare hook is slow","check":"time it",
+                "supports":["B1"],"contradicts":["A1","C1","D1"]},
+            seen
+        ]),
+    );
+    assert_eq!(first.refused, None);
+    let offer = rules::kind_rule(Kind::Debug).conclude;
+    assert!(says(&first, offer, &[]));
+    let reworded = json!({"op":"revise","node":"hooks","text":"a hook run alone is slow"});
+    let reopened = add(&service, &id, json!([reworded]));
+    assert!(!says(&reopened, offer, &[]));
+    let again = add(&service, &id, json!([seen]));
+    assert!(says(&again, offer, &[]));
+    let input = json!({"session":id,"summary":RECORD_TEXT,"causes":["B1"],"require_resolved":true});
+    let reply = service.conclude(&id, serde_json::from_value(input).unwrap());
+    assert_eq!(reply.refused, None);
+    let outcome = record_line(&reply.text, rules::OUTCOME_LABEL).unwrap();
+    assert!(outcome.contains(&wire(&Outcome::Resolved)));
+    assert_eq!(record_line(&reply.text, rules::GAPS), None);
+    let cause = record_line(&reply.text, rules::label::CAUSE).unwrap();
+    assert!(cause.contains("B1") && cause.contains(&wire(&CauseStatus::Confirmed)));
+    let counts = service.stats_data().metrics.counts;
+    for (counter, wanted) in [
+        ("causes_contradicted", 3),
+        ("causes_returned", 3),
+        ("checks_two_sided", 1),
+        ("checks_one_sided", 0),
+    ] {
+        assert_eq!(counts.get(counter), Some(&wanted), "{counter}");
+    }
+}
+
+#[test]
+fn a_flipped_result_is_named_even_when_every_cause_is_out() {
+    let service = Service::new(Limits::default());
+    let id = four_suspects(&service, json!({}));
+    let check = |node: &str, result: &str| json!({"op":"check","node":node,"result":result,"ref":"run","basis":"ran"});
+    let mut items: Vec<Value> = ["B1", "C1", "D1"]
+        .iter()
+        .map(|cause| json!({"op":"assumption","text":"no trace","check":"look","contradicts":[cause]}))
+        .collect();
+    items.push(
+        json!({"op":"assumption","text":"the test fails","check":"run it","supports":["A1"]}),
+    );
+    items.extend(["n1", "n2", "n3", "n4"].map(|node| check(node, "verified")));
+    assert_eq!(add(&service, &id, Value::Array(items)).refused, None);
+    let answer = add(&service, &id, json!([check("n4", "falsified")]));
+    assert_within_budget(&answer);
+    let flipped = ["n4", "verified", "falsified"];
+    assert!(says(&answer, rules::RESULT_FLIPPED, &flipped));
+    assert!(says(&answer, rules::RULED_OUT, &[]));
+}
+
+#[test]
+fn a_disproved_statement_is_not_listed_against_a_cause() {
+    let service = Service::new(Limits::default());
+    let id = four_suspects(&service, json!({}));
+    let answer = add(
+        &service,
+        &id,
+        json!([
+            {"op":"assumption","text":"slow alone","check":"time it","supports":["A1"],"contradicts":["B1"]},
+            {"op":"check","node":"n1","result":"falsified","ref":"timing","basis":"ran"},
+            {"op":"evidence","text":"seen","refs":["log"],"basis":"read","contradicts":["C1","D1"]}
+        ]),
+    );
+    assert_eq!(answer.refused, None);
+    let record = close(&service, &id, json!({"causes":["B1"]}));
+    let listed = |node: &str| record.contains(&rules::fill(rules::CONTRADICTED_BY, &[node]));
+    assert!(!listed("n1") && listed("n2"));
+}
+
+#[test]
+fn compare_in_debug_keeps_ratings_and_requirements() {
+    let service = Service::new(Limits::default());
+    let named = json!({"criteria": ["cost to test"], "requirements": ["explains the log"]});
+    let id = four_suspects(&service, named);
+    let answer = add(
+        &service,
+        &id,
+        json!([
+            {"op":"score","criterion":"c1","branch":"A","rating":"strong","reason":"cheap"},
+            {"op":"assess","requirement":"r1","branch":"A","fit":"failed","reason":"r","refs":["x"],"basis":"read"}
+        ]),
+    );
+    assert_eq!(answer.refused, None);
+    let table = service.compare(&id).text;
+    for shown in [
+        wire(&parallel_thinking::model::Rating::Strong),
+        wire(&Fit::Failed),
+    ] {
+        assert!(table.contains(&shown), "{shown}");
+    }
+}
+
+fn tagged(text: &str, id: &str, code: rules::NudgeCode) -> bool {
+    text.lines()
+        .filter(|line| line.contains(id))
+        .any(|line| line.contains(rules::challenge_tag(code)))
+}
+
+fn picked_a() -> Value {
+    json!({"verdict":"pick","chosen":"A","require_resolved":true,"flip":CONTINUATION,
+        "reasons":[{"criterion":"c1","reason":"a"},{"criterion":"c2","reason":"b"}],
+        "traps":[{"branch":"B","trap":"t"}]})
+}
+
+#[test]
+fn every_view_tags_an_open_challenge_and_an_optional_one_still_resolves() {
+    let service = Service::new(Limits::default());
+    let (id, write) = scored_pair(&service, ["strong", "weak", "mixed", "strong"], json!([]));
+    let code = rules::NudgeCode::RunTheLeader;
+    assert_eq!(write.nudge, Some(code));
+    for text in [
+        write.text,
+        service.compare(&id).text,
+        view(&service, &id, View::Brief),
+        view(&service, &id, View::Full),
+    ] {
+        assert!(tagged(&text, "q1", code), "{text}");
+    }
+    let record = close(&service, &id, picked_a());
+    assert!(record.contains(&wire(&Outcome::Resolved)));
+    let challenges = record_line(&record, rules::CHALLENGES_LABEL).unwrap();
+    assert!(challenges.contains(rules::challenge_tag(code)));
+    assert!(challenges.contains(rules::nudge_rule(code).repair));
+}
+
+#[test]
+fn a_required_challenge_is_tagged_and_keeps_a_guarded_close_editable() {
+    let service = Service::new(Limits::default());
+    let (id, write) = scored_pair(&service, ["strong", "weak", "strong", "mixed"], json!([]));
+    let code = rules::NudgeCode::AllStrong;
+    assert_eq!(write.nudge, Some(code));
+    assert!(tagged(&service.compare(&id).text, "q1", code));
+    let mut input = picked_a();
+    input["session"] = json!(id);
+    input["summary"] = json!(RECORD_TEXT);
+    let refused = service.conclude(&id, serde_json::from_value(input).unwrap());
+    assert_eq!(refused.refused, Some(rules::RefusalCode::VerdictIncomplete));
+    let more = json!([{"op":"node","branch":"B","kind":"note","text":"still open"}]);
+    assert_eq!(add(&service, &id, more).refused, None);
+}
+
+#[test]
+fn the_record_lists_original_program_runs_apart_from_measured_ones() {
+    let service = Service::new(Limits::default());
+    let id = start(
+        &service,
+        json!({"problem":"p","kind":"decision","alternatives":[{"label":"ledger","hypothesis":"a"},{"label":"totals","hypothesis":"b"}]}),
+    );
+    add(
+        &service,
+        &id,
+        json!([
+            {"op":"node","branch":"A","kind":"evidence","text":"starter double-pays","refs":["pytest"],"basis":"ran","subject":"original"},
+            {"op":"node","branch":"B","kind":"evidence","text":"built and replayed","refs":["pytest"],"basis":"ran","subject":"proposal"}
+        ]),
+    );
+    assert!(service.compare(&id).text.contains(rules::ORIGINAL_RUNS_ROW));
+    let full = view(&service, &id, View::Full);
+    let line_of = |node: &str| {
+        full.lines()
+            .find(|line| line.trim_start().starts_with(&format!("{node} ")))
+            .expect("node line")
+            .to_string()
+    };
+    let original = wire(&Subject::Original);
+    assert!(line_of("A1").contains(&original) && !line_of("B1").contains(&original));
+    let record = close_open(&service, &id);
+    let original = record_line(&record, rules::ORIGINAL_RUNS).expect("original runs line");
+    assert!(original.contains("A1") && !original.contains("B1"));
+}
+
+#[test]
+fn the_grid_and_record_show_requirements_and_the_excluded_option() {
+    let service = Service::new(Limits::default());
+    let id = start(
+        &service,
+        json!({"problem":"p","kind":"decision","criteria":["cost"],"requirements":["reuse previews"],
+            "alternatives":[{"label":"cache","hypothesis":"a"},{"label":"replay","hypothesis":"b"}]}),
+    );
+    let write = add(
+        &service,
+        &id,
+        json!([
+            {"op":"node","branch":"A","kind":"evidence","text":"keeps frames","refs":["design"],"basis":"read"},
+            {"op":"node","branch":"B","kind":"evidence","text":"recomputes","refs":["bench"],"basis":"ran","subject":"proposal"},
+            {"op":"score","criterion":"c1","branch":"A","rating":"weak","reason":REASON},
+            {"op":"score","criterion":"c1","branch":"B","rating":"strong","reason":REASON},
+            {"op":"assess","requirement":"r1","branch":"A","fit":"met","reason":REASON,"refs":["design"],"basis":"read"},
+            {"op":"assess","requirement":"r1","branch":"B","fit":"failed","reason":REASON,"refs":["bench"],"basis":"ran","subject":"proposal"}
+        ]),
+    );
+    assert!(
+        write
+            .text
+            .contains(&rules::fill(rules::COMPARISON_EXCLUDED, &["B", "2"]))
+    );
+    let compare = service.compare(&id).text;
+    let row = compare
+        .lines()
+        .find(|line| line.starts_with("| r1"))
+        .expect("requirement row");
+    assert!(row.contains(&wire(&Fit::Met)) && row.contains(&wire(&Fit::Failed)));
+    let record = close(
+        &service,
+        &id,
+        json!({"verdict":"pick","chosen":"A","flip":CONTINUATION,"reasons":[{"criterion":"c1","reason":"a"}],"traps":[{"branch":"B","trap":"t"}]}),
+    );
+    assert!(
+        record_line(&record, rules::REQUIREMENTS_LABEL)
+            .expect("requirements line")
+            .contains("r1")
+    );
 }

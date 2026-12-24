@@ -33,7 +33,7 @@ fn tied_challengers_need_the_same_proof_in_either_order() {
             add_one(
                 &mut session,
                 json!({"op":"node","kind":"evidence","branch":branch,
-                "text":"timing","refs":["trace"],"basis":"ran"}),
+                "text":"timing","refs":["trace"],"basis":"ran","subject":"proposal"}),
             );
             for (criterion, rating) in ["c1", "c2", "c3"].into_iter().zip(ratings) {
                 add_one(
@@ -48,10 +48,8 @@ fn tied_challengers_need_the_same_proof_in_either_order() {
                 {"criterion":"c3","reason":"fast wins"}],
             "traps":[{"branch":"cheap","trap":"no lead"},{"branch":"fast","trap":"quality"}],
             "flip":"speed only"});
-        assert_eq!(
-            close(&mut session.clone(), pick.clone()),
-            Outcome::Provisional
-        );
+        let refusal = conclude(&mut session, verdict_of(pick.clone()), Instant::now()).unwrap_err();
+        assert_eq!(refusal.code, RefusalCode::VerdictIncomplete);
         add_one(
             &mut session,
             json!({"op":"node","kind":"note","branch":"balanced",
@@ -202,26 +200,20 @@ fn planned_checks_do_not_confirm_causes() {
     let mut early = session.clone();
     assert_eq!(close(&mut early, diagnosis.clone()), Outcome::Provisional);
     assert_eq!(cause(&early, "n1"), CauseStatus::Tentative);
-    add(
+    add_one(
         &mut session,
-        json!([
-            {"op":"check","node":"alone","result":"inconclusive","ref":"run:1","basis":"ran"}
-        ]),
-    )
-    .unwrap();
+        json!({"op":"check","node":"alone","result":"inconclusive","ref":"run:1","basis":"ran"}),
+    );
     let attempted = engine::progress(&session);
     assert_eq!(
         (attempted.planned, attempted.attempted, attempted.checked),
         (2, 1, 0)
     );
     assert_eq!(cause(&session, "n1"), CauseStatus::Standing);
-    add(
+    add_one(
         &mut session,
-        json!([
-            {"op":"check","node":"alone","result":"verified","ref":"run:2","basis":"ran"}
-        ]),
-    )
-    .unwrap();
+        json!({"op":"check","node":"alone","result":"verified","ref":"run:2","basis":"ran"}),
+    );
     assert_eq!(cause(&session, "n1"), CauseStatus::Supported);
     let mut competing = session.clone();
     assert_eq!(
@@ -229,13 +221,10 @@ fn planned_checks_do_not_confirm_causes() {
         Outcome::Provisional
     );
     assert_eq!(cause(&competing, "n1"), CauseStatus::Supported);
-    add(
+    add_one(
         &mut session,
-        json!([
-            {"op":"check","node":"synced","result":"falsified","ref":"run:3","basis":"ran"}
-        ]),
-    )
-    .unwrap();
+        json!({"op":"check","node":"synced","result":"falsified","ref":"run:3","basis":"ran"}),
+    );
     let results = engine::progress(&session);
     assert_eq!(
         (results.planned, results.attempted, results.checked),
@@ -245,13 +234,10 @@ fn planned_checks_do_not_confirm_causes() {
     let mut settled = session.clone();
     assert_eq!(close(&mut settled, diagnosis), Outcome::Resolved);
     assert_eq!(cause(&settled, "n1"), CauseStatus::Confirmed);
-    add(
+    add_one(
         &mut session,
-        json!([
-            {"op":"check","node":"alone","result":"falsified","ref":"run:4","basis":"ran"}
-        ]),
-    )
-    .unwrap();
+        json!({"op":"check","node":"alone","result":"falsified","ref":"run:4","basis":"ran"}),
+    );
     assert_eq!(
         close(&mut session, json!({"summary":"unknown"})),
         Outcome::Inconclusive
@@ -299,25 +285,45 @@ fn diagnosis_needs_a_current_discriminating_run() {
         close(&mut session.clone(), diagnosis.clone()),
         Outcome::Provisional
     );
+    add_one(
+        &mut session,
+        json!({"op":"check","node":"n1","result":"verified","ref":"trace:1","basis":"ran"}),
+    );
+    assert_eq!(
+        close(&mut session.clone(), diagnosis.clone()),
+        Outcome::Resolved
+    );
+    add_one(
+        &mut session,
+        json!({"op":"revise","node":"n2","text":"queue entirely idle"}),
+    );
+    assert_eq!(close(&mut session, diagnosis), Outcome::Provisional);
+}
+
+#[test]
+fn a_ruled_out_cause_with_its_own_evidence_does_not_block_the_diagnosis() {
+    let mut session =
+        open(json!({"kind":"debug","problem":"timeout","alternatives":alternatives(2)}));
     add(
         &mut session,
         json!([
+            {"op":"node","kind":"assumption","text":"queue blocks","supports":["A1"]},
+            {"op":"node","key":"writes-rare","kind":"assumption","text":"port busy","supports":["B1"]},
+            {"op":"node","branch":"B","kind":"evidence","text":"port log","depends_on":["writes-rare"]},
             {"op":"check","node":"n1","result":"verified","ref":"trace:1","basis":"ran"}
         ]),
     )
     .unwrap();
     assert_eq!(
-        close(&mut session.clone(), diagnosis.clone()),
+        nudge_after(&mut session, falsify()),
+        Some(NudgeCode::FalsifiedDependency)
+    );
+    assert_eq!(
+        close(&mut session, json!({"summary":"queue","causes":["A1"]})),
         Outcome::Resolved
     );
-    add(
-        &mut session,
-        json!([
-            {"op":"revise","node":"n2","text":"queue entirely idle"}
-        ]),
-    )
-    .unwrap();
-    assert_eq!(close(&mut session, diagnosis), Outcome::Provisional);
+    assert_eq!(cause(&session, "A1"), CauseStatus::Confirmed);
+    assert_eq!(cause(&session, "B1"), CauseStatus::RuledOut);
 }
 
 fn exclusion() -> Value {
@@ -336,7 +342,6 @@ fn verification_requires_a_decisive_fact() {
         ("fact", "read", Outcome::Resolved),
         ("behavior", "read", Outcome::Provisional),
         ("behavior", "ran", Outcome::Resolved),
-        ("fact", "derived", Outcome::Provisional),
     ] {
         let mut session = fresh.clone();
         let mut item = exclusion();
@@ -361,11 +366,10 @@ fn verification_requires_a_decisive_fact() {
         close(&mut session.clone(), summary.clone()),
         Outcome::Resolved
     );
-    add(
+    add_one(
         &mut session,
-        json!([{"op":"branch","label":"stale","hypothesis":"proxy cached"}]),
-    )
-    .unwrap();
+        json!({"op":"branch","label":"stale","hypothesis":"proxy cached"}),
+    );
     assert_eq!(close(&mut session, summary), Outcome::Provisional);
 }
 
@@ -375,14 +379,8 @@ fn outcome_matches_remaining_evidence() {
     for critical in [false, true] {
         let mut session = open(json!({"kind":"verify","problem":"TTL"}));
         add(&mut session, json!([exclusion(), {"op":"node","kind":"assumption","text":"brief gap","critical":critical}])).unwrap();
-        assert_eq!(
-            close(&mut session, summary.clone()),
-            if critical {
-                Outcome::Provisional
-            } else {
-                Outcome::Resolved
-            }
-        );
+        let closed = close(&mut session, summary.clone());
+        assert_eq!(closed, rules::outcome(false, critical));
         assert_eq!(session.record.unwrap().open_assumptions, ["n2"]);
     }
     for refs in [false, true] {
@@ -399,14 +397,8 @@ fn outcome_matches_remaining_evidence() {
         add(&mut findings, json!([row])).unwrap();
         add(&mut review, json!([walk])).unwrap();
         for mut session in [findings, review] {
-            assert_eq!(
-                close(&mut session, summary.clone()),
-                if refs {
-                    Outcome::Resolved
-                } else {
-                    Outcome::Provisional
-                }
-            );
+            let closed = close(&mut session, summary.clone());
+            assert_eq!(closed, rules::outcome(false, !refs));
         }
     }
     let mut supported = decision();

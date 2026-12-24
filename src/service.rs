@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::engine::{self, Events, Phase, Refusal};
 use crate::input::{ConcludeInput, Item, OpKind, StartInput, View};
 use crate::model::{IdKind, NodeKind, RowFields, Session, Status, wire};
-use crate::render;
+use crate::render::{self, minutes};
 use crate::rules::{self, NudgeCode, RefusalCode, fill};
 use crate::stats::{Metrics, Stats};
 use crate::store::Store;
@@ -45,6 +45,7 @@ pub struct Answer {
     pub session: Option<String>,
     pub listed: Vec<String>,
     pub item: Option<String>,
+    pub example: Option<String>,
     pub open_count: usize,
     pub next_offset: Option<usize>,
 }
@@ -55,6 +56,7 @@ impl Answer {
             text: render::refusal(refusal),
             refused: Some(refusal.code),
             item: refusal.item.clone(),
+            example: refusal.example.clone(),
             ..Self::default()
         }
     }
@@ -93,15 +95,28 @@ fn parse(items: Vec<Value>) -> Result<Vec<Item>, Refusal> {
         .enumerate()
         .map(|(index, value)| {
             Item::deserialize(&value).map_err(|error| {
-                let reason = unknown_field(&value).unwrap_or_else(|| error.to_string());
-                Refusal::new(RefusalCode::BadItem, &[reason])
-                    .at(&fill(rules::ITEM_LABEL, &[(index + 1).to_string()]))
+                let refusal = match unknown_field(&value) {
+                    Some((reason, example)) => {
+                        Refusal::new(RefusalCode::BadItem, &[reason]).or_example(example)
+                    }
+                    None => Refusal::new(RefusalCode::BadItem, &[error.to_string()]),
+                };
+                refusal.at(&fill(rules::ITEM_LABEL, &[(index + 1).to_string()]))
             })
         })
         .collect()
 }
 
-fn unknown_field(value: &Value) -> Option<String> {
+fn concludes(name: &str) -> bool {
+    name != rules::SESSION_FIELD
+        && schemars::schema_for!(ConcludeInput)
+            .as_value()
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|properties| properties.contains_key(name))
+}
+
+fn unknown_field(value: &Value) -> Option<(String, &'static str)> {
     let object = value.as_object()?;
     let op = OpKind::deserialize(object.get(rules::ITEM_FIELDS[0])?).ok()?;
     let known = |name: &str| {
@@ -113,18 +128,27 @@ fn unknown_field(value: &Value) -> Option<String> {
             .any(|field| field == name)
     };
     let name = object.keys().find(|name| !known(name))?;
+    let fields = rules::op_fields(op);
     if RowFields::NAMES.contains(&name.as_str()) {
-        return Some(fill(rules::FIELD_HOME, &[name.as_str()]));
+        return Some((
+            fill(rules::FIELD_HOME, &[name.as_str()]),
+            rules::ROW_EXAMPLE,
+        ));
     }
-    let takes: Vec<&str> = rules::op_fields(op).takes().collect();
-    Some(fill(
-        rules::FIELD_UNKNOWN,
-        &[name.clone(), wire(&op), takes.join(rules::ID_SEPARATOR)],
+    if concludes(name) {
+        return Some((
+            fill(rules::FIELD_CONCLUDE, &[name.as_str()]),
+            rules::CONCLUDE_EXAMPLE,
+        ));
+    }
+    let takes: Vec<&str> = fields.takes().collect();
+    Some((
+        fill(
+            rules::FIELD_UNKNOWN,
+            &[name.clone(), wire(&op), takes.join(rules::ID_SEPARATOR)],
+        ),
+        fields.example,
     ))
-}
-
-fn minutes(duration: Duration) -> u64 {
-    duration.as_secs().div_ceil(60)
 }
 
 #[test]
@@ -281,13 +305,7 @@ impl Service {
     }
 
     pub fn show(&self, id: Option<&str>, view: View, branch: Option<&str>) -> Answer {
-        let Some(id) = id.filter(|s| !s.is_empty()) else {
-            return self.refuse(&Refusal::new(
-                RefusalCode::Missing,
-                &["session", rules::LIVE_HANDLE],
-            ));
-        };
-        self.on(id, |session| {
+        self.on(id.unwrap_or_default(), |session| {
             touch(session);
             let progress = engine::progress(session);
             let text = match view {
@@ -327,10 +345,17 @@ impl Service {
     }
 
     fn unknown_session(&self, id: &str) -> Refusal {
+        let id = id.trim();
+        if id.is_empty() {
+            return Refusal::new(
+                RefusalCode::Missing,
+                &[rules::SESSION_FIELD, rules::LIVE_HANDLE],
+            );
+        }
         Refusal::new(
             RefusalCode::UnknownSession,
             &[
-                id.trim().to_string(),
+                id.to_string(),
                 minutes(self.limits.active_ttl).to_string(),
                 minutes(self.limits.concluded_ttl).to_string(),
             ],
@@ -381,11 +406,9 @@ impl Service {
 
     pub fn sessions_page(&self, open_only: bool, offset: usize, limit: usize) -> Answer {
         let now = Instant::now();
-        let (rows, open_count, next_offset) =
-            self.store
-                .page(open_only, offset, limit.clamp(1, rules::PAGE_MAX), |s| {
-                    render::list_line(s, now, self.limits.concluded_ttl)
-                });
+        let (rows, open_count, next_offset) = self.store.page(open_only, offset, limit, |s| {
+            render::list_line(s, now, self.limits.concluded_ttl)
+        });
         let mut lines: Vec<_> = rows.iter().map(|(_, s)| s.clone()).collect();
         if lines.is_empty() {
             lines.push(rules::NO_SESSIONS.to_string());

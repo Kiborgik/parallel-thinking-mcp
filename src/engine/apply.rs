@@ -1,12 +1,14 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
+use super::evidence::based;
 use super::readiness::progress;
-use super::{Applied, Change, Progress, Refusal};
+use super::{Applied, Change, Progress, Refusal, Table};
 use crate::input::{Item, OpKind, StartInput};
 use crate::model::{
-    AssumptionState, Basis, Branch, CheckResult, Criterion, IdKind, KeyEntry, Kind, Lens, Link,
-    LinkKind, Node, NodeKind, Rating, Revision, Score, Session, Status, Versus, Walk, wire,
+    Assessment, AssumptionState, Basis, Branch, CheckResult, Criterion, Fit, IdKind, KeyEntry,
+    Lens, Link, LinkKind, Node, NodeKind, Rating, Requirement, Revision, Score, Session, Status,
+    Subject, Versus, Walk, wire,
 };
 use crate::rules::{self, RefusalCode, choices, fill};
 
@@ -46,8 +48,10 @@ pub fn start(
     let mut session = Session::new(id, problem, input.kind, client, now);
     session.project = trimmed(input.project);
     session.milestone = trimmed(input.milestone);
-    if input.kind == Kind::Verify && input.alternatives.len() >= 2 {
-        session.kind = Kind::Decision;
+    if input.alternatives.len() >= 2
+        && let Some(kind) = rules::kind_rule(input.kind).with_alternatives
+    {
+        session.kind = kind;
     }
     let criteria = input
         .criteria
@@ -57,7 +61,16 @@ pub fn start(
         .lenses
         .into_iter()
         .map(|text| text_item(OpKind::Lens, text));
-    let [criterion_label, lens_label, alternative_label] = rules::START_LABELS;
+    let requirements = input
+        .requirements
+        .into_iter()
+        .map(|text| text_item(OpKind::Requirement, text));
+    let [
+        criterion_label,
+        lens_label,
+        alternative_label,
+        requirement_label,
+    ] = rules::START_LABELS;
     let alternatives = input.alternatives.into_iter().map(|alternative| Item {
         op: OpKind::Branch,
         label: Some(alternative.label),
@@ -65,9 +78,10 @@ pub fn start(
         ..Item::default()
     });
     let items = labelled(criterion_label, criteria)
+        .chain(labelled(requirement_label, requirements))
         .chain(labelled(lens_label, lenses))
         .chain(labelled(alternative_label, alternatives));
-    apply_labelled(session, items, max_nodes, now)
+    apply_labelled(session, items, max_nodes, now, rules::start_example)
 }
 
 fn labelled(
@@ -87,7 +101,9 @@ pub fn apply(
 ) -> Result<(Applied, Progress), Refusal> {
     let (draft, mut applied) = prepare_add(session, items, max_nodes, now)?;
     let state = progress(&draft);
-    applied.events.became_ready = state.ready && !super::readiness::ready(session);
+    let before = Table::of(session);
+    applied.events.became_ready = state.ready && !super::readiness::ready(session, &before);
+    applied.returned = before.returned(&state.table);
     *session = draft;
     Ok((applied, state))
 }
@@ -102,7 +118,17 @@ pub(crate) fn prepare_add(
         return Err(Refusal::new::<&str>(RefusalCode::Concluded, &[]));
     }
     let items = labelled(rules::ITEM_LABEL, items.into_iter());
-    apply_labelled(session.clone(), items, max_nodes, now)
+    apply_labelled(session.clone(), items, max_nodes, now, rules::add_example)
+}
+
+type Examples = fn(OpKind) -> Option<&'static str>;
+
+fn located(refusal: Refusal, label: &str, op: OpKind, examples: Examples) -> Refusal {
+    let refusal = refusal.at(label);
+    match examples(op).filter(|_| rules::refusal_rule(refusal.code).example) {
+        Some(example) => refusal.or_example(example),
+        None => refusal,
+    }
 }
 
 fn apply_labelled(
@@ -110,12 +136,15 @@ fn apply_labelled(
     items: impl Iterator<Item = (String, Item)>,
     max_nodes: usize,
     now: Instant,
+    examples: Examples,
 ) -> Result<(Session, Applied), Refusal> {
     let mut applied = Applied::default();
     let had_nodes = !draft.nodes.is_empty();
     let mut seen: HashSet<String> = HashSet::new();
     let mut promotion = None;
     for (label, mut item) in items {
+        let op = item.op;
+        let fail = |refusal: Refusal| located(refusal, &label, op, examples);
         let key = item
             .key
             .take()
@@ -127,9 +156,9 @@ fn apply_labelled(
                     serde_json::to_string(&item).expect("serializable item"),
                 )
             });
-        unused_field(&item).map_err(|refusal| refusal.at(&label))?;
+        unused_field(&item).map_err(fail)?;
         if let Some((key, print)) = &key {
-            check_key(&draft, &mut seen, key, print).map_err(|refusal| refusal.at(&label))?;
+            check_key(&draft, &mut seen, op, key, print).map_err(fail)?;
             if let Some(existing) = draft.keys.get(key) {
                 if existing.visible {
                     applied.created.push(existing.id.clone());
@@ -138,13 +167,14 @@ fn apply_labelled(
                 continue;
             }
             if let Some(kind) = rules::named_target(item.op) {
-                name_free(&draft, key, kind, None).map_err(|refusal| refusal.at(&label))?;
+                name_free(&draft, key, kind, None).map_err(fail)?;
             }
         }
-        super::nudge::validate_answer(&draft, &item).map_err(|refusal| refusal.at(&label))?;
-        let created = apply_item(&mut draft, item.clone(), max_nodes, &mut applied)
-            .map_err(|refusal| refusal.at(&label))?;
-        let op = item.op;
+        super::nudge::validate_answer(&draft, &item).map_err(fail)?;
+        draft.steps += 1;
+        let created =
+            apply_item(&mut draft, item.clone(), max_nodes, &mut applied).map_err(fail)?;
+        reflag(&mut draft);
         applied.changes.push(Change {
             item,
             id: created.id().to_string(),
@@ -166,8 +196,7 @@ fn apply_labelled(
         if matches!(op, OpKind::Promote | OpKind::Branch)
             && rules::kind_rule(draft.kind).seed_hypotheses
         {
-            seed_hypotheses(&mut draft, max_nodes, &mut applied)
-                .map_err(|refusal| refusal.at(&label))?;
+            seed_hypotheses(&mut draft, max_nodes, &mut applied).map_err(fail)?;
         }
         if op == OpKind::Promote {
             promotion = Some(label);
@@ -176,9 +205,14 @@ fn apply_labelled(
     if let Some(label) = promotion
         && draft.branches.len() < 2
     {
-        return Err(bad_item(rules::INVALID_PROMOTION, &[]).at(&label));
+        return Err(located(
+            bad_item(rules::INVALID_PROMOTION, &[]).bare(),
+            &label,
+            OpKind::Promote,
+            examples,
+        ));
     }
-    reflag(&mut draft);
+    draft.prune_versus();
     applied.events.first_note = !had_nodes && !draft.nodes.is_empty();
     draft.last_activity = now;
     Ok((draft, applied))
@@ -240,12 +274,12 @@ fn unused_field(item: &Item) -> Result<(), Refusal> {
 }
 
 fn kind_field(field: &str, kind: NodeKind) -> Result<(), Refusal> {
-    if let Some(owner) = rules::field_owner(field)
-        && owner != kind
+    if let Some(owners) = rules::field_owners(field)
+        && !owners.contains(&kind)
     {
         return Err(bad_item(
             rules::FIELD_KIND,
-            &[field.to_string(), wire(&owner)],
+            &[field.to_string(), rules::kind_names(owners)],
         ));
     }
     Ok(())
@@ -258,10 +292,11 @@ fn bad_item(template: &str, args: &[String]) -> Refusal {
 fn check_key(
     session: &Session,
     seen: &mut HashSet<String>,
+    op: OpKind,
     key: &str,
     print: &str,
 ) -> Result<(), Refusal> {
-    if rules::looks_like_id(key) {
+    if rules::ambiguous_key(op, key) {
         return Err(Refusal::new(RefusalCode::KeyLooksLikeId, &[key]));
     }
     if !seen.insert(key.to_string()) {
@@ -293,8 +328,8 @@ fn apply_item(
     match item.op {
         OpKind::Promote => {
             let target = need(item.target_kind, "target_kind", rules::INVALID_PROMOTION)?;
-            if session.kind != Kind::Verify || !matches!(target, Kind::Decision | Kind::Debug) {
-                return Err(bad_item(rules::INVALID_PROMOTION, &[]));
+            if !rules::kind_rule(session.kind).promotes.contains(&target) {
+                return Err(bad_item(rules::INVALID_PROMOTION, &[]).bare());
             }
             session.kind = target;
             Ok(Created::Hidden(wire(&target)))
@@ -306,10 +341,12 @@ fn apply_item(
         OpKind::Score => score_op(session, item, applied),
         OpKind::Walk => walk_op(session, item),
         OpKind::Revise => revise_op(session, item),
-        OpKind::Criterion => criterion_op(session, item),
-        OpKind::Lens => lens_op(session, item),
+        OpKind::Criterion => named_op::<Criterion>(session, item),
+        OpKind::Lens => named_op::<Lens>(session, item),
         OpKind::Confidence => confidence_op(session, item, applied),
         OpKind::Versus => versus_op(session, item, applied),
+        OpKind::Requirement => named_op::<Requirement>(session, item),
+        OpKind::Assess => assess_op(session, item),
     }
 }
 
@@ -326,14 +363,7 @@ fn versus_op(session: &mut Session, item: Item, applied: &mut Applied) -> Result
         *id == criterion
             && ((*one == winner && *other == loser) || (*one == loser && *other == winner))
     }) {
-        let eligible = pairs
-            .iter()
-            .map(|(id, one, other)| fill(rules::PAIR, &[id, one, other]))
-            .collect::<Vec<_>>();
-        return Err(bad_item(
-            rules::INVALID_VERSUS,
-            &[criterion, winner, loser, rules::capped_or_none(&eligible)],
-        ));
+        return Err(untied(session, &pairs, criterion, winner, loser).bare());
     }
     session
         .versus
@@ -348,6 +378,30 @@ fn versus_op(session: &mut Session, item: Item, applied: &mut Applied) -> Result
         even: item.even,
         reason,
     }))
+}
+
+fn untied(
+    session: &Session,
+    pairs: &[(String, String, String)],
+    criterion: String,
+    winner: String,
+    loser: String,
+) -> Refusal {
+    for branch in [&winner, &loser] {
+        let failed: Vec<&str> = session.failed_requirements(branch).collect();
+        if !failed.is_empty() {
+            let named = [branch.clone(), failed.join(rules::ID_SEPARATOR)];
+            return bad_item(rules::EXCLUDED_VERSUS, &named);
+        }
+    }
+    let eligible: Vec<String> = pairs
+        .iter()
+        .map(|(id, one, other)| fill(rules::PAIR, &[id, one, other]))
+        .collect();
+    bad_item(
+        rules::INVALID_VERSUS,
+        &[criterion, winner, loser, rules::capped_or_none(&eligible)],
+    )
 }
 
 fn add_link(
@@ -366,6 +420,7 @@ fn add_link(
         from,
         to,
         kind,
+        stated_at: session.steps,
     });
     id
 }
@@ -375,8 +430,12 @@ fn link_targets(
     raw: &[String],
     kind: LinkKind,
 ) -> Result<Vec<(String, LinkKind)>, Refusal> {
+    node_refs(session, raw).map(|ids| ids.into_iter().map(|id| (id, kind)).collect())
+}
+
+fn node_refs(session: &Session, raw: &[String]) -> Result<Vec<String>, Refusal> {
     raw.iter()
-        .map(|reference_text| reference(session, reference_text, IdKind::Node).map(|id| (id, kind)))
+        .map(|reference_text| reference(session, reference_text, IdKind::Node))
         .collect()
 }
 
@@ -442,15 +501,17 @@ fn node_op(
             &[rules::REFS_FIELD, rules::HINT_RIVAL_REFS],
         ));
     }
-    let depends_on = item
-        .depends_on
-        .iter()
-        .map(|raw| reference(session, raw, IdKind::Node))
-        .collect::<Result<Vec<_>, _>>()?;
+    let depends_on = node_refs(session, &item.depends_on)?;
     if kind == NodeKind::Assumption && (!refs.is_empty() || item.basis.is_some()) {
         return Err(Refusal::new(RefusalCode::AssumptionRefs, &[wire(&kind)]));
     }
-    let basis = proof_basis(&refs, item.basis, !depends_on.is_empty())?;
+    let basis = proof_basis(&refs, item.basis, &depends_on)?;
+    subject_rules(
+        runs_need_subject(session),
+        branch.as_ref(),
+        basis,
+        item.subject,
+    )?;
     let mut links = link_targets(session, &item.supports, LinkKind::Supports)?;
     links.extend(link_targets(
         session,
@@ -490,12 +551,15 @@ fn node_op(
         confidence,
         refs,
         basis,
+        subject: item.subject,
         depends_on,
         critical: item.critical,
         state,
         check: trimmed(item.check),
         row: item.row.map(|row| row.map(line)),
         history: Vec::new(),
+        stated_at: session.steps,
+        checked_at: 0,
         flagged: false,
     });
     for (to, kind) in links {
@@ -542,20 +606,40 @@ fn check_op(session: &mut Session, item: Item, applied: &mut Applied) -> Result<
     let result = need(item.result, "result", &choices(CheckResult::ALL))?;
     let evidence = text(item.r#ref, "ref")?;
     let basis = needed_basis(item.basis)?;
+    let needs_subject = runs_need_subject(session);
+    let step = session.steps;
+    let judged = rules::kind_rule(session.kind).names_cause;
     let node = session
         .node_mut(&id)
         .filter(|node| node.kind == NodeKind::Assumption)
         .ok_or_else(|| Refusal::new(RefusalCode::NotAssumption, &[id.as_str()]))?;
+    subject_rules(
+        needs_subject,
+        node.branch.as_ref(),
+        Some(basis),
+        item.subject,
+    )?;
     if !node.refs.is_empty() {
         node.history.push(snapshot(node));
     }
-    node.state = Some(match result {
+    let found = match result {
         CheckResult::Verified => AssumptionState::Verified,
         CheckResult::Falsified => AssumptionState::Falsified,
         CheckResult::Inconclusive => AssumptionState::Unverified,
-    });
+    };
+    if judged
+        && let Some(before) = node.state.replace(found)
+        && ![before, found].contains(&AssumptionState::Unverified)
+        && before != found
+    {
+        let changed = [id.clone(), wire(&before), wire(&found)];
+        applied.notes.push(fill(rules::RESULT_FLIPPED, &changed));
+    }
+    node.state = Some(found);
+    node.checked_at = step;
     node.refs = vec![evidence];
     node.basis = Some(basis);
+    node.subject = item.subject;
     if result == CheckResult::Falsified {
         applied.events.falsified.push(id.clone());
     }
@@ -573,26 +657,79 @@ fn score_op(session: &mut Session, item: Item, applied: &mut Applied) -> Result<
     {
         applied.rating_changes += 1;
     }
-    session
-        .scores
-        .retain(|score| !(score.criterion == criterion && score.branch == branch));
-    let id = session.next_serial(rules::SCORE_PREFIX);
-    let created = push_hidden(&mut session.scores, id, |id| Score {
-        id,
-        criterion,
-        branch,
-        rating,
-        reason,
-    });
-    if !session.versus.is_empty() {
-        let pairs = session.tie_pairs();
-        session.versus.retain(|entry| {
-            pairs
-                .iter()
-                .any(|(id, one, other)| entry.settles(id, one, other))
-        });
+    let same = (criterion.clone(), branch.clone());
+    Ok(regrade(
+        session,
+        rules::SCORE_PREFIX,
+        |session| &mut session.scores,
+        |score| (&score.criterion, &score.branch) == (&same.0, &same.1),
+        |id| Score {
+            id,
+            criterion,
+            branch,
+            rating,
+            reason,
+        },
+    ))
+}
+
+fn regrade<T>(
+    session: &mut Session,
+    prefix: &str,
+    list: fn(&mut Session) -> &mut Vec<T>,
+    same: impl Fn(&T) -> bool,
+    build: impl FnOnce(String) -> T,
+) -> Created {
+    list(session).retain(|entry| !same(entry));
+    let id = session.next_serial(prefix);
+    let created = push_hidden(list(session), id, build);
+    session.prune_versus();
+    created
+}
+
+fn assess_op(session: &mut Session, item: Item) -> Result<Created, Refusal> {
+    let requirement = target(
+        session,
+        item.requirement,
+        "requirement",
+        IdKind::Requirement,
+    )?;
+    let branch = target(session, item.branch, "branch", IdKind::Branch)?;
+    let fit = need(item.fit, "fit", &choices(Fit::ALL))?;
+    let reason = text(item.reason, "reason")?;
+    let refs = clean(item.refs);
+    let depends_on = node_refs(session, &item.depends_on)?;
+    let basis = proof_basis(&refs, item.basis, &depends_on)?;
+    subject_rules(
+        runs_need_subject(session),
+        Some(&branch),
+        basis,
+        item.subject,
+    )?;
+    if fit != Fit::Unknown && basis.is_none() {
+        return Err(Refusal::new(
+            RefusalCode::Missing,
+            &[rules::BASIS_FIELD, rules::HINT_FIT_EVIDENCE],
+        ));
     }
-    Ok(created)
+    let same = (requirement.clone(), branch.clone());
+    Ok(regrade(
+        session,
+        rules::ASSESSMENT_PREFIX,
+        |session| &mut session.assessments,
+        |entry| (&entry.requirement, &entry.branch) == (&same.0, &same.1),
+        |id| Assessment {
+            id,
+            requirement,
+            branch,
+            fit,
+            reason,
+            refs,
+            basis,
+            subject: item.subject,
+            depends_on,
+        },
+    ))
 }
 
 fn walk_op(session: &mut Session, item: Item) -> Result<Created, Refusal> {
@@ -632,6 +769,7 @@ fn revise_op(session: &mut Session, item: Item) -> Result<Created, Refusal> {
         && item.row.is_none()
         && refs.is_empty()
         && item.basis.is_none()
+        && item.subject.is_none()
     {
         return Err(Refusal::new(
             RefusalCode::Missing,
@@ -642,6 +780,8 @@ fn revise_op(session: &mut Session, item: Item) -> Result<Created, Refusal> {
         .text
         .map(|value| required(&value, "text"))
         .transpose()?;
+    let needs_subject = runs_need_subject(session);
+    let step = session.steps;
     if let Some(node) = session.node_mut(&id) {
         let mut row = node.row.clone();
         if let Some(update) = item.row {
@@ -659,22 +799,40 @@ fn revise_op(session: &mut Session, item: Item) -> Result<Created, Refusal> {
             || row != node.row
             || (prediction.is_some() && prediction != node.prediction)
             || (observation.is_some() && observation != node.observation)
-            || (item.claim_type.is_some() && item.claim_type != node.claim_type);
-        let basis = if !changed && refs.is_empty() && !node.refs.is_empty() {
-            item.basis
+            || (item.claim_type.is_some() && item.claim_type != node.claim_type)
+            || (item.subject.is_some() && item.subject != node.subject);
+        let held = if changed || !refs.is_empty() {
+            &refs
         } else {
-            proof_basis(&refs, item.basis, false)?
+            &node.refs
         };
+        let basis = match item.basis {
+            None if refs.is_empty() => None,
+            basis => proof_basis(held, basis, &node.depends_on)?,
+        };
+        let (kept_basis, kept_subject) = if changed {
+            (None, None)
+        } else {
+            (node.basis, node.subject)
+        };
+        subject_rules(
+            needs_subject,
+            node.branch.as_ref(),
+            basis.or(kept_basis),
+            item.subject.or(kept_subject),
+        )?;
         node.history.push(snapshot(node));
         if changed {
             node.refs.clear();
             node.basis = None;
+            node.subject = None;
             if node.state.is_some() {
                 node.state = Some(AssumptionState::Unverified);
             }
         }
-        if let Some(replacement) = replacement {
+        if let Some(replacement) = replacement.filter(|text| *text != node.text) {
             node.text = replacement;
+            node.stated_at = step;
         }
         node.prediction = prediction.or(node.prediction.take());
         node.observation = observation.or(node.observation.take());
@@ -688,32 +846,54 @@ fn revise_op(session: &mut Session, item: Item) -> Result<Created, Refusal> {
         if basis.is_some() {
             node.basis = basis;
         }
+        if item.subject.is_some() {
+            node.subject = item.subject;
+        }
         node.row = row;
     }
     Ok(Created::Hidden(id))
 }
 
-fn criterion_op(session: &mut Session, item: Item) -> Result<Created, Refusal> {
-    let body = text(item.text, "text")?;
-    let after_arguing = session.nodes.iter().any(|node| node.branch.is_some());
-    let id = format!("{}{}", rules::CRITERION_PREFIX, session.criteria.len() + 1);
-    name_free(session, &body, IdKind::Criterion, Some(&id))?;
-    session.criteria.push(Criterion {
-        id: id.clone(),
-        text: body,
-        after_arguing,
-    });
-    Ok(Created::Visible(id))
+trait Named: Sized {
+    const KIND: IdKind;
+    const PREFIX: &'static str;
+    fn list(session: &mut Session) -> &mut Vec<Self>;
+    fn named(session: &Session, id: String, text: String) -> Self;
 }
 
-fn lens_op(session: &mut Session, item: Item) -> Result<Created, Refusal> {
+macro_rules! named_lists {
+    ($($type:ident => $field:ident, $prefix:path, $build:expr);* $(;)?) => {
+        $(
+            impl Named for $type {
+                const KIND: IdKind = IdKind::$type;
+                const PREFIX: &'static str = $prefix;
+                fn list(session: &mut Session) -> &mut Vec<Self> {
+                    &mut session.$field
+                }
+                fn named(session: &Session, id: String, text: String) -> Self {
+                    ($build)(session, id, text)
+                }
+            }
+        )*
+    };
+}
+
+named_lists!(
+    Criterion => criteria, rules::CRITERION_PREFIX, |session: &Session, id, text| Criterion {
+        id,
+        text,
+        after_arguing: session.nodes.iter().any(|node| node.branch.is_some()),
+    };
+    Lens => lenses, rules::LENS_PREFIX, |_: &Session, id, text| Lens { id, text };
+    Requirement => requirements, rules::REQUIREMENT_PREFIX, |_: &Session, id, text| Requirement { id, text };
+);
+
+fn named_op<T: Named>(session: &mut Session, item: Item) -> Result<Created, Refusal> {
     let body = text(item.text, "text")?;
-    let id = format!("{}{}", rules::LENS_PREFIX, session.lenses.len() + 1);
-    name_free(session, &body, IdKind::Lens, Some(&id))?;
-    session.lenses.push(Lens {
-        id: id.clone(),
-        text: body,
-    });
+    let id = format!("{}{}", T::PREFIX, T::list(session).len() + 1);
+    name_free(session, &body, T::KIND, Some(&id))?;
+    let entry = T::named(session, id.clone(), body);
+    T::list(session).push(entry);
     Ok(Created::Visible(id))
 }
 
@@ -777,6 +957,7 @@ fn snapshot(node: &Node) -> Revision {
         claim_type: node.claim_type,
         refs: node.refs.clone(),
         basis: node.basis,
+        subject: node.subject,
         state: node.state,
         row: node.row.clone(),
     }
@@ -789,17 +970,42 @@ fn needed_basis(basis: Option<Basis>) -> Result<Basis, Refusal> {
 fn proof_basis(
     refs: &[String],
     basis: Option<Basis>,
-    rests_on_nodes: bool,
+    depends_on: &[String],
 ) -> Result<Option<Basis>, Refusal> {
-    match (refs.is_empty(), basis) {
-        (false, _) => needed_basis(basis).map(Some),
-        (true, Some(Basis::Derived)) if rests_on_nodes => Ok(Some(Basis::Derived)),
-        (true, Some(_)) => Err(Refusal::new(
-            RefusalCode::Missing,
-            &[rules::REFS_FIELD, rules::HINT_BASIS_REFS],
-        )),
-        (true, None) => Ok(None),
+    match basis {
+        None if refs.is_empty() => Ok(None),
+        None => needed_basis(basis).map(Some),
+        Some(_) if based(basis, refs, depends_on) => Ok(basis),
+        Some(basis) => {
+            let (field, hint) = rules::basis_hint(basis);
+            Err(Refusal::new(RefusalCode::Missing, &[field, hint]))
+        }
     }
+}
+
+fn subject_rules(
+    runs_need_subject: bool,
+    branch: Option<&String>,
+    basis: Option<Basis>,
+    subject: Option<Subject>,
+) -> Result<(), Refusal> {
+    if subject.is_some() && basis.is_none() {
+        return Err(Refusal::new(
+            RefusalCode::Missing,
+            &[rules::BASIS_FIELD, &choices(Basis::ALL)],
+        ));
+    }
+    if runs_need_subject && branch.is_some() && basis == Some(Basis::Ran) && subject.is_none() {
+        return Err(Refusal::new(
+            RefusalCode::Missing,
+            &[rules::SUBJECT_FIELD, rules::HINT_SUBJECT],
+        ));
+    }
+    Ok(())
+}
+
+fn runs_need_subject(session: &Session) -> bool {
+    rules::kind_rule(session.kind).run_subject
 }
 
 fn target(
@@ -850,9 +1056,13 @@ fn name_free(
 ) -> Result<(), Refusal> {
     if rules::reserved_name(name, kind) && !assigned.is_some_and(|id| name.eq_ignore_ascii_case(id))
     {
+        let reserved = fill(
+            rules::RESERVED_ID,
+            &[wire(&kind), assigned.unwrap_or_default().to_string()],
+        );
         return Err(Refusal::new(
             RefusalCode::NameTaken,
-            &[name, rules::RESERVED_ID],
+            &[name.to_string(), reserved],
         ));
     }
     let taken = session.find_exact(name, kind).or_else(|| {

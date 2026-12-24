@@ -1,4 +1,4 @@
-use crate::engine::Applied;
+use crate::engine::{Applied, Table};
 use crate::input::OpKind;
 use crate::model::{ChallengeState, Kind, NodeKind, Outcome, Session, VerdictKind, wire};
 use crate::rules::{self, NudgeCode, RefusalCode};
@@ -35,6 +35,7 @@ impl Metrics {
 
     pub(crate) fn write(&mut self, applied: &Applied) {
         self.add("rating_changes", applied.rating_changes as u64);
+        self.add("causes_returned", applied.returned as u64);
         for change in &applied.changes {
             if let Some(result) = change
                 .item
@@ -54,6 +55,12 @@ impl Metrics {
         result.category("intent", &session.initial_kind);
         result.category("kind", &session.kind);
         result.category("outcome", &record.outcome);
+        let table = Table::of(session);
+        result.add("causes_contradicted", table.contradicted() as u64);
+        for row in table.rows.iter().filter(|row| row.checked()) {
+            result.add("checks_two_sided", u64::from(row.separates()));
+            result.add("checks_one_sided", u64::from(!row.separates()));
+        }
         result.add(
             "promotions",
             u64::from(session.kind != session.initial_kind),
@@ -71,6 +78,13 @@ impl Metrics {
         for q in &session.nudges.challenges {
             result.category(&format!("question.{}", wire(&q.code)), &q.state);
         }
+        for requirement in &session.requirements {
+            for branch in &session.branches {
+                if let Some(fit) = session.fit(&requirement.id, &branch.id) {
+                    result.category("requirement", &fit);
+                }
+            }
+        }
         if record.verdict == Some(VerdictKind::Pick)
             && let Some(chosen) = record.chosen.as_deref()
         {
@@ -79,6 +93,7 @@ impl Metrics {
                 "first_picks",
                 u64::from(session.branches.first().is_some_and(|b| b.id == chosen)),
             );
+            result.add("picks_excluded", u64::from(!session.eligible(chosen)));
             if let Some(leader) = session.leader() {
                 result.add("picks_with_leader", 1);
                 result.add("departures", u64::from(leader != chosen));

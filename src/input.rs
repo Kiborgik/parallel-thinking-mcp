@@ -2,7 +2,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    Basis, CheckResult, ClaimType, Kind, LinkKind, NodeKind, Rating, RowFields, VerdictKind,
+    Basis, CheckResult, ClaimType, Fit, Kind, LinkKind, NodeKind, Rating, RowFields, Subject,
+    VerdictKind,
 };
 use crate::rules::{self, schema};
 use crate::variants::all_variants;
@@ -32,6 +33,9 @@ pub struct StartInput {
     #[serde(default)]
     #[schemars(description = schema::ALTERNATIVES)]
     pub alternatives: Vec<Alternative>,
+    #[serde(default)]
+    #[schemars(description = schema::REQUIREMENTS)]
+    pub requirements: Vec<String>,
 }
 
 all_variants! {
@@ -52,6 +56,8 @@ all_variants! {
         Lens,
         Confidence,
         Versus,
+        Requirement,
+        Assess,
     }
 }
 
@@ -89,6 +95,8 @@ pub struct Item {
     pub refs: Vec<String>,
     #[schemars(description = schema::BASIS)]
     pub basis: Option<Basis>,
+    #[schemars(description = schema::SUBJECT)]
+    pub subject: Option<Subject>,
     #[serde(default, alias = "dependsOn", skip_serializing_if = "Vec::is_empty")]
     #[schemars(description = schema::DEPENDS_ON)]
     pub depends_on: Vec<String>,
@@ -112,6 +120,7 @@ pub struct Item {
     #[schemars(description = schema::EVEN)]
     pub even: bool,
     pub node: Option<String>,
+    #[schemars(description = schema::RESULT)]
     pub result: Option<CheckResult>,
     pub r#ref: Option<String>,
     pub criterion: Option<String>,
@@ -119,6 +128,9 @@ pub struct Item {
     pub reason: Option<String>,
     pub lens: Option<String>,
     pub note: Option<String>,
+    pub requirement: Option<String>,
+    #[schemars(description = schema::FIT)]
+    pub fit: Option<Fit>,
 }
 
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
